@@ -17,6 +17,9 @@ import { COLORS, MAX_SPLIT, type Group, type SplitLayout } from '../shared/types
 import folderInputSvg from 'lucide-static/icons/folder-input.svg'
 import privateSvg from 'lucide-static/icons/venetian-mask.svg'
 import { Dragger } from './drag'
+import { keyLabel, tabOrder } from '../shared/keys.ts'
+import { holdSidebarOut } from './compact'
+import { menuKeys, returnToPage, takeKeyboard } from './keyboard'
 import { downloadsButton, type Seen } from './downloads'
 import { send, subscribe } from './host-client'
 import { icons } from './icons'
@@ -60,6 +63,16 @@ class GroveSidebar extends HTMLElement {
   private renaming?: { groupId: string; input: HTMLInputElement }
   private rendering = false
   private readonly seenDownloads: Seen = { ids: new Set(), primed: false }
+  // The tabs' numbers (Ctrl+1–9), when shown.
+  private numbers?: Map<string, number>
+  // While the sidebar has the keyboard (Alt+S): what has focus, as its
+  // data-nav key ("entry:<id>", "folder:<id>", "new-tab", "workspace"), kept
+  // across renders. Each focusable row's menu, by the same key.
+  private nav?: { key: string }
+  private readonly menus = new Map<string, MenuItem[]>()
+  // Digits typed in the sidebar, for a tab number past 9.
+  private typed = ''
+  private typedTimer?: ReturnType<typeof setTimeout>
 
   connectedCallback(): void {
     const sheet = new CSSStyleSheet()
@@ -74,9 +87,29 @@ class GroveSidebar extends HTMLElement {
       'mousedown',
       (ev) => {
         if (!this.menu || !ev.composedPath().includes(this.menu)) this.closeMenu()
+        // A click anywhere ends keyboard navigation (the click decides
+        // where the keyboard goes).
+        if (this.nav && !ev.composedPath().includes(this)) this.endNav(false)
       },
       true
     )
+    this.root.addEventListener('keydown', (ev) => this.navKey(ev as KeyboardEvent))
+    this.root.addEventListener('focusin', (ev) => {
+      const key = (ev.target as HTMLElement | null)?.dataset?.nav
+      if (this.nav && key) this.nav.key = key
+    })
+    this.root.addEventListener('focusout', (ev) => {
+      // Focus gone from the sidebar altogether (not a re-render, nor into
+      // a menu, the editor or a folder's name field, all in here).
+      const to = (ev as FocusEvent).relatedTarget as Node | null
+      // (A menu closing takes its focused item with it: focus comes back to
+      // the row.)
+      const fromMenu = (ev.target as Element | null)?.closest?.('.menu')
+      if (!this.nav || this.rendering || fromMenu || (to && this.root.contains(to))) return
+      setTimeout(() => {
+        if (this.nav && !this.root.activeElement && !this.rendering) this.endNav(false)
+      }, 0)
+    })
   }
 
   private render(): void {
@@ -90,6 +123,9 @@ class GroveSidebar extends HTMLElement {
     const ws = s.workspace
     const scrollTop = this.root.querySelector('.scroll')?.scrollTop ?? 0
     const scroll = el('div', 'scroll')
+    const order = tabOrder(s)
+    this.numbers = s.settings.tabNumbers ? new Map(order.map((e, i) => [e.id, i + 1])) : undefined
+    this.menus.clear()
 
     if (s.essentials.length) {
       const grid = el('div', 'essentials')
@@ -140,6 +176,7 @@ class GroveSidebar extends HTMLElement {
     newTab.addEventListener('click', () => {
       openNewTabSearch()
     })
+    newTab.dataset.nav = 'new-tab'
     scroll.append(newTab)
 
     scroll.append(...this.items(tabs, s, 'tabs'))
@@ -152,6 +189,7 @@ class GroveSidebar extends HTMLElement {
     scroll.scrollTop = scrollTop
     if (field && !field.isConnected) this.renaming = undefined
     else if (typing) field?.focus()
+    else if (this.nav && !this.menu && !this.editor) this.focusNav()
   }
 
   private indicator(s: WindowState): HTMLElement {
@@ -161,6 +199,8 @@ class GroveSidebar extends HTMLElement {
     const wsIcon = el('span', 'icon')
     wsIcon.append(workspaceIcon(ws.icon))
     indicator.append(wsIcon, el('span', 'name', ws.name))
+    indicator.dataset.nav = 'workspace'
+    this.menus.set('workspace', this.workspaceMenu(ws, s))
     indicator.addEventListener('dblclick', () => this.openEditor(ws))
     indicator.addEventListener('contextmenu', (ev) => {
       ev.preventDefault()
@@ -254,6 +294,8 @@ class GroveSidebar extends HTMLElement {
     tile.title = e.title
     tile.style.setProperty('--favicon', `url("${faviconFor(e)}")`)
     tile.append(favicon(e))
+    const n = this.numberBadge(e)
+    if (n) tile.append(n)
     tile.dataset.kind = 'essential'
     this.wire(tile, e, [
       ...this.pinItems(e, 'Essential'),
@@ -289,6 +331,8 @@ class GroveSidebar extends HTMLElement {
       ev.stopPropagation()
       send(unpin ? { type: 'setPinned', entryId: e.id, pinned: false } : { type: 'close', entryId: e.id })
     })
+    const n = this.numberBadge(e)
+    if (n) row.append(n)
     row.append(close)
     row.dataset.kind = 'tab'
     row.dataset.section = section
@@ -407,20 +451,23 @@ class GroveSidebar extends HTMLElement {
     head.dataset.kind = 'folder'
     head.dataset.group = group.id
     head.dataset.section = section
+    head.dataset.nav = `folder:${group.id}`
     head.addEventListener('pointerdown', (ev) => this.drag.press(ev, { groupId: group.id }))
     head.addEventListener('click', () => send({ type: 'toggleFolder', groupId: group.id }))
+    const folderMenu: MenuItem[] = [
+      [
+        group.pinned ? 'Unpin from workspace' : 'Pin to workspace',
+        () => send({ type: 'setFolderPinned', groupId: group.id, pinned: !group.pinned })
+      ],
+      ['Rename folder', () => this.renameFolder(group)],
+      'separator',
+      ['Ungroup', () => send({ type: 'ungroup', groupId: group.id })],
+      [`Delete folder and ${tabCount(members.length)}`, () => send({ type: 'deleteFolder', groupId: group.id })]
+    ]
+    this.menus.set(`folder:${group.id}`, folderMenu)
     head.addEventListener('contextmenu', (ev) => {
       ev.preventDefault()
-      this.openMenu(ev, [
-        [
-          group.pinned ? 'Unpin from workspace' : 'Pin to workspace',
-          () => send({ type: 'setFolderPinned', groupId: group.id, pinned: !group.pinned })
-        ],
-        ['Rename folder', () => this.renameFolder(group)],
-        'separator',
-        ['Ungroup', () => send({ type: 'ungroup', groupId: group.id })],
-        [`Delete folder and ${tabCount(members.length)}`, () => send({ type: 'deleteFolder', groupId: group.id })]
-      ])
+      this.openMenu(ev, folderMenu)
     })
     head.append(this.deleteFolderButton(group, members.length))
     box.append(head)
@@ -532,6 +579,8 @@ class GroveSidebar extends HTMLElement {
   private workspaceMenu(w: WorkspaceSummary, s: WindowState): MenuItem[] {
     return [
       ['Edit workspace…', () => this.openEditor(w)],
+      ['New workspace…', () => this.openEditor(undefined)],
+      'separator',
       ['New blank window', () => send({ type: 'newBlankWindow' })],
       ['New private window', () => send({ type: 'newPrivateWindow' })],
       ...(s.workspaces.length > 1
@@ -553,6 +602,7 @@ class GroveSidebar extends HTMLElement {
     this.editor = workspaceEditor(existing, defaults, (fields) => {
       this.editor?.remove()
       this.editor = undefined
+      if (this.nav) setTimeout(() => this.focusNav(), 0)
       if (!fields) return
       if (existing) send({ type: 'editWorkspace', workspaceId: existing.id, ...fields })
       else send({ type: 'newWorkspace', ...fields })
@@ -562,6 +612,8 @@ class GroveSidebar extends HTMLElement {
 
   private wire(node: HTMLElement, e: EntryView, menu: MenuItem[]): void {
     node.dataset.entry = e.id
+    node.dataset.nav = `entry:${e.id}`
+    this.menus.set(`entry:${e.id}`, menu)
     node.addEventListener('mousedown', (ev) => {
       if (ev.button === 0) send({ type: 'activate', entryId: e.id })
     })
@@ -579,6 +631,12 @@ class GroveSidebar extends HTMLElement {
   // workspaces are shared across windows, so Chrome's per-window tab menu
   // can't manage them).
   private openMenu(ev: MouseEvent, items: MenuItem[]): void {
+    this.openMenuAt(ev.clientX, ev.clientY, items)
+  }
+
+  // `keyboard`: opened from the keyboard, with focus on its first item;
+  // the keyboard goes back to the sidebar's row when it closes.
+  private openMenuAt(x: number, y: number, items: MenuItem[], keyboard = false): void {
     this.closeMenu()
     const menu = el('div', 'menu')
     // No separator first, last or twice in a row.
@@ -594,23 +652,228 @@ class GroveSidebar extends HTMLElement {
       button.addEventListener('click', () => {
         this.closeMenu()
         run()
+        // Back to the row, unless what it ran took the keyboard (the
+        // workspace editor, a folder's name field).
+        if (this.nav) setTimeout(() => !this.editor && !this.renaming && this.focusNav(), 0)
       })
       menu.append(button)
     }
     menu.addEventListener('mousedown', (e) => e.stopPropagation())
+    menu.addEventListener('keydown', (e) => {
+      if (menuKeys(e, [...menu.querySelectorAll<HTMLElement>('.menu-item')])) return e.stopPropagation()
+      if (e.key === 'Escape' || (e.key === 'Tab' && !e.ctrlKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.closeMenu()
+        if (this.nav) this.focusNav()
+      }
+    })
     this.menu = menu
     this.root.append(menu)
     // Keep it inside the sidebar: open upward near the bottom.
     const box = this.getBoundingClientRect()
     const h = menu.offsetHeight
-    const top = Math.min(ev.clientY - box.top, box.height - h - 4)
-    menu.style.left = `${Math.max(0, Math.min(ev.clientX - box.left, box.width - 170))}px`
+    const top = Math.min(y - box.top, box.height - h - 4)
+    menu.style.left = `${Math.max(0, Math.min(x - box.left, box.width - 170))}px`
     menu.style.top = `${Math.max(0, top)}px`
+    if (keyboard) menu.querySelector<HTMLElement>('.menu-item')?.focus()
   }
 
   private closeMenu(): void {
     this.menu?.remove()
     this.menu = undefined
+  }
+
+  // ---- Tab numbers and the keyboard (src/keys.ts, shared/keys.ts) ----
+
+  // A tab's number: Ctrl+1–8 reach the first eight and Ctrl+9 the last;
+  // the ones between are dimmer (Ctrl+Shift+A, then the number).
+  private numberBadge(e: EntryView): HTMLElement | undefined {
+    const n = this.numbers?.get(e.id)
+    if (!n) return undefined
+    const last = n === this.numbers!.size
+    const badge = el('span', `tab-number${n > 8 && !last ? ' far' : ''}`, String(n))
+    const mac = navigator.platform.startsWith('Mac')
+    badge.title = n <= 8 ? keyLabel(`Ctrl+${n}`, mac) : last ? `${keyLabel('Ctrl+9', mac)} (the last tab)` : `${keyLabel('Ctrl+Shift+A', mac)}, then ${n}`
+    return badge
+  }
+
+  // Alt+S: the sidebar takes the keyboard, on the window's tab. (In
+  // compact mode it comes out over the page meanwhile.) `then` runs once
+  // it has it.
+  focusList(then?: () => void): void {
+    if (!this.state) return
+    holdSidebarOut(true)
+    takeKeyboard(() => {
+      const active = this.state?.activeEntryId
+      this.nav = { key: active && this.navItem(`entry:${active}`) ? `entry:${active}` : (this.navItems()[0]?.dataset.nav ?? '') }
+      this.focusNav()
+      then?.()
+    })
+  }
+
+  // Alt+M: the window's tab's menu, from the keyboard.
+  openTabMenu(): void {
+    const active = this.state?.activeEntryId
+    if (!active) return
+    this.focusList(() => this.openNavMenu(`entry:${active}`))
+  }
+
+  // Alt+W: the workspace's menu (edit, new, delete).
+  openWorkspaceMenu(): void {
+    if (this.state?.blank) return
+    this.focusList(() => {
+      this.nav = { key: 'workspace' }
+      this.focusNav()
+      this.openNavMenu('workspace')
+    })
+  }
+
+  private openNavMenu(key: string): void {
+    const node = this.navItem(key)
+    const items = this.menus.get(key)
+    if (!node || !items?.length) return
+    const r = node.getBoundingClientRect()
+    this.openMenuAt(r.left + 24, r.bottom, items, true)
+  }
+
+  private navItems(): HTMLElement[] {
+    return [...this.root.querySelectorAll<HTMLElement>('[data-nav]')].filter((n) => n.offsetParent !== null)
+  }
+
+  private navItem(key: string): HTMLElement | undefined {
+    return this.navItems().find((n) => n.dataset.nav === key)
+  }
+
+  // Focus on the row navigation is at, or on the window's tab if that row
+  // has gone (closed, moved to another workspace).
+  private focusNav(): void {
+    if (!this.nav) return
+    const active = this.state?.activeEntryId
+    const node = this.navItem(this.nav.key) ?? (active ? this.navItem(`entry:${active}`) : undefined) ?? this.navItems()[0]
+    if (!node) return
+    this.nav.key = node.dataset.nav!
+    // (Rows take focus only from the keyboard: a click on one stays a click.)
+    node.tabIndex = -1
+    this.toggleAttribute('keyboard-nav', true)
+    node.focus({ preventScroll: true })
+    node.scrollIntoView({ block: 'nearest' })
+  }
+
+  // Leaves keyboard navigation; `toPage` gives the page the keyboard.
+  private endNav(toPage = true): void {
+    if (!this.nav) return
+    this.nav = undefined
+    this.closeMenu()
+    this.removeAttribute('keyboard-nav')
+    holdSidebarOut(false)
+    if (toPage) returnToPage()
+    else (this.root.activeElement as HTMLElement | null)?.blur()
+  }
+
+  private navKey(ev: KeyboardEvent): void {
+    const target = ev.target as HTMLElement
+    const key = target.dataset?.nav
+    if (!this.nav || !key || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey) return
+    const items = this.navItems()
+    const at = items.indexOf(target)
+    const moveTo = (i: number): void => {
+      const node = items[Math.max(0, Math.min(items.length - 1, i))]
+      if (!node) return
+      this.nav!.key = node.dataset.nav!
+      this.focusNav()
+    }
+    const [kind, id] = key.includes(':') ? [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)] : [key, '']
+    const group = kind === 'folder' ? this.state?.workspace.groups.find((g) => g.id === id) : undefined
+    const entry = kind === 'entry' ? [...(this.state?.essentials ?? []), ...(this.state?.workspace.entries ?? [])].find((e) => e.id === id) : undefined
+    let handled = true
+    switch (ev.key) {
+      case 'ArrowDown':
+        moveTo(at + 1)
+        break
+      case 'ArrowUp':
+        moveTo(at - 1)
+        break
+      case 'Tab':
+        moveTo(at + (ev.shiftKey ? -1 : 1))
+        break
+      case 'Home':
+        moveTo(0)
+        break
+      case 'End':
+        moveTo(items.length - 1)
+        break
+      case 'Enter':
+      case ' ':
+        if (entry) {
+          this.endNav(true)
+          if (entry.id !== this.state?.activeEntryId) send({ type: 'activate', entryId: entry.id })
+        } else if (group) send({ type: 'toggleFolder', groupId: group.id })
+        else if (kind === 'new-tab') {
+          // The search takes the keyboard itself.
+          this.endNav(false)
+          openNewTabSearch()
+        } else if (kind === 'workspace' && this.state && !this.state.blank) this.openEditor(this.state.workspaces.find((w) => w.id === this.state!.workspace.id))
+        break
+      case 'ArrowRight':
+        if (group?.collapsed) send({ type: 'toggleFolder', groupId: group.id })
+        else handled = false
+        break
+      case 'ArrowLeft':
+        if (group && !group.collapsed) send({ type: 'toggleFolder', groupId: group.id })
+        else if (entry?.groupId) {
+          this.nav.key = `folder:${entry.groupId}`
+          this.focusNav()
+        } else handled = false
+        break
+      case 'Delete':
+      case 'Backspace':
+        if (entry) {
+          // Focus goes on to the next row (or the one before, at the end).
+          const next = items[at + 1]?.dataset.nav?.startsWith('entry:') ? items[at + 1] : items[at - 1]
+          if (next) this.nav.key = next.dataset.nav!
+          send({ type: 'close', entryId: entry.id })
+        } else handled = false
+        break
+      case 'F2':
+        if (group) this.renameFolder(group)
+        else if (kind === 'workspace' && this.state) this.openEditor(this.state.workspaces.find((w) => w.id === this.state!.workspace.id))
+        else handled = false
+        break
+      case 'ContextMenu':
+      case 'm':
+        this.openNavMenu(key)
+        break
+      case 'F10':
+        if (ev.shiftKey) this.openNavMenu(key)
+        else handled = false
+        break
+      case 'Escape':
+        this.endNav(true)
+        break
+      default:
+        if (/^[0-9]$/.test(ev.key)) this.typeNumber(ev.key)
+        else handled = false
+    }
+    if (handled) {
+      ev.preventDefault()
+      ev.stopPropagation()
+    }
+  }
+
+  // Digits typed in the sidebar go to that tab's row (Enter opens it):
+  // "1", "2" within a moment is tab 12.
+  private typeNumber(digit: string): void {
+    clearTimeout(this.typedTimer)
+    this.typed += digit
+    this.typedTimer = setTimeout(() => (this.typed = ''), 900)
+    const want = Number(this.typed)
+    const found = [...(this.numbers ?? [])].find(([, n]) => n === want)
+    // Without numbers shown, the same order.
+    const id = found?.[0] ?? (this.state ? tabOrder(this.state)[want - 1]?.id : undefined)
+    if (!id || !this.nav) return
+    this.nav.key = `entry:${id}`
+    this.focusNav()
   }
 }
 

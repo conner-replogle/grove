@@ -43,6 +43,7 @@ function clean(s: GroveSettings): GroveSettings {
     autoOrganize: s.autoOrganize === true,
     debug: s.debug === true,
     agents: s.agents !== false,
-    agentScripts: s.agentScripts === true
+    agentScripts: s.agentScripts === true,
+    tabNumbers: s.tabNumbers !== false
   }
 }

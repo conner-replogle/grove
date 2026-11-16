@@ -53,6 +53,7 @@ import { Widevine } from '../host/widevine.ts'
 import { AgentServer, agentSocket } from '../host/agents.ts'
 import { fetchDictionaries } from '../host/dictionaries.ts'
 import { UI_BINDING, UI_RECEIVER } from '../shared/protocol.ts'
+import { GROVE_KEYS, prefsKey } from '../shared/keys.ts'
 import { PipeCDP } from './cdp.mjs'
 
 const home = homedir()
@@ -169,6 +170,9 @@ function prepareBridge() {
   const manifest = JSON.parse(readFileSync(join(EXTENSION_SOURCE, 'manifest.json'), 'utf8'))
   manifest.version = `${manifest.version}.${hash.readUInt16BE(0)}`
   manifest.background.service_worker = name
+  // Grove's keyboard shortcuts (shared/keys.ts): their keys are bound in
+  // prepareProfile.
+  for (const k of GROVE_KEYS) manifest.commands[k.command] = { description: k.description }
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
   for (const [f, source] of sources) writeFileSync(join(dir, f === 'grove-bridge.js' ? name : f), source)
@@ -241,7 +245,32 @@ function prepareProfile() {
     const key = mac ? `mac:Command+Shift+${letter}` : `${win ? 'windows' : 'linux'}:Ctrl+Shift+${letter}`
     if (!commands[key]) commands[key] = { command_name, extension: unpackedId(BRIDGE_DIR), global: false }
   }
+  bindGroveKeys(commands)
   writeFileSync(file, JSON.stringify(prefs))
+}
+
+// Grove's keyboard shortcuts (shared/keys.ts), as the bridge's commands.
+// Each default is written once (<profile>/grove-keys.json remembers which):
+// a key the user then changed or removed at chrome://extensions/shortcuts
+// stays as they left it. A key another extension has is left to it.
+function bindGroveKeys(commands) {
+  const record = join(PROFILE, 'grove-keys.json')
+  let applied = []
+  try {
+    applied = JSON.parse(readFileSync(record, 'utf8'))
+  } catch {}
+  const done = new Set(applied)
+  const id = unpackedId(BRIDGE_DIR)
+  for (const k of GROVE_KEYS) {
+    if (done.has(k.command)) continue
+    done.add(k.command)
+    const key = prefsKey(k, process.platform)
+    const taken = commands[key]
+    if (taken && taken.extension !== id) continue
+    // (Grove's own key, from before: the table's command has it now.)
+    commands[key] = { command_name: k.command, extension: id, global: false }
+  }
+  writeFileSync(record, JSON.stringify([...done]))
 }
 
 const GOOGLE_SEARCH = () => ({
@@ -472,6 +501,21 @@ const host = new GroveHost(
       const sessionId = sessionOfWindow(windowId)
       if (!sessionId) return
       cdp.send('Runtime.evaluate', { expression: `window.${UI_RECEIVER}?.openNewTabSearch()` }, sessionId).catch(() => {})
+    },
+    key(windowId, command) {
+      const sessionId = sessionOfWindow(windowId)
+      if (!sessionId) return
+      cdp.send('Runtime.evaluate', { expression: `window.${UI_RECEIVER}?.key(${JSON.stringify(command)})` }, sessionId).catch(() => {})
+    },
+    keyList(windowId, keys) {
+      const sessionId = sessionOfWindow(windowId)
+      if (!sessionId) return
+      cdp.send('Runtime.evaluate', { expression: `window.${UI_RECEIVER}?.keyList(${JSON.stringify(keys)})` }, sessionId).catch(() => {})
+    },
+    tabList(windowId, tabs) {
+      const sessionId = sessionOfWindow(windowId)
+      if (!sessionId) return
+      cdp.send('Runtime.evaluate', { expression: `window.${UI_RECEIVER}?.tabList(${JSON.stringify(tabs)})` }, sessionId).catch(() => {})
     },
     suggestions(windowId, input, list) {
       const sessionId = sessionOfWindow(windowId)

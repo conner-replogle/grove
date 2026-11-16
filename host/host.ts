@@ -7,7 +7,7 @@
 // is instant; the idle sweep (unloadIdle) frees pages no window has shown
 // for a while. (Decision 2 had workspaces no window shows keep no pages,
 // which made every return to a workspace reload its tabs from scratch.)
-import { DEFAULT_SETTINGS, type DebugStatus, type DownloadView, type EntryView, type HistorySuggestion, type HostCommand, type PermissionDecision, type PermissionKind, type SiteInfo, type SyncStatus, type StoreOffer, type UpdateStatus, type WindowState, type WorkersAiStatus } from '../shared/protocol.ts'
+import { DEFAULT_SETTINGS, type DebugStatus, type DownloadView, type EntryView, type HistorySuggestion, type HostCommand, type PermissionDecision, type PermissionKind, type SiteInfo, type SyncStatus, type StoreOffer, type TabListItem, type UpdateStatus, type WindowState, type WorkersAiStatus } from '../shared/protocol.ts'
 import type { Entry, Model, Workspace } from '../shared/types.ts'
 import { HistoryIndex, type HistoryItem } from './history-index.ts'
 import * as M from './model.ts'
@@ -53,6 +53,8 @@ export type BridgeEvent =
   // The user's computer went idle or locked, or is in use again.
   | { type: 'idle'; state: 'active' | 'idle' | 'locked' }
   | { type: 'tabPainted'; tabId: number }
+  // One of Grove's keyboard shortcuts (shared/keys.ts), pressed in a window.
+  | { type: 'key'; command: string; windowId: number }
   | { type: 'historyVisited'; item: HistoryItem }
   | { type: 'extensionUninstalled'; id: string }
   | { type: 'translateState'; tabId: number; state: 'translating' | 'translated' | 'original'; source?: string }
@@ -77,6 +79,12 @@ export interface UiSink {
   // and giving it back to that.
   keyboard(windowId: number): Promise<KeyboardHolder | undefined>
   restoreKeyboard(windowId: number, holder: KeyboardHolder): Promise<void>
+  // One of Grove's keyboard shortcuts, for the window's UI to act on.
+  key(windowId: number, command: string): void
+  // Every tab the tab search can go to (listTabs).
+  tabList(windowId: number, tabs: TabListItem[]): void
+  // The keys Grove's commands have (listKeys).
+  keyList(windowId: number, keys: { name: string; shortcut: string }[]): void
 }
 
 export type KeyboardHolder = 'page' | 'ui'
@@ -378,6 +386,10 @@ export class GroveHost {
       case 'idle':
         if (e.state !== 'active' && this.autoOrganize) void this.organizeAll()
         return
+      case 'key':
+        // (A window Grove doesn't show, such as a popup, has no UI.)
+        if (this.windows.has(e.windowId)) this.ui.key(e.windowId, e.command)
+        return
       case 'tabPainted':
         if (!this.tabWindow.has(e.tabId) || this.painted.has(e.tabId)) return
         this.painted.add(e.tabId)
@@ -649,6 +661,14 @@ export class GroveHost {
         return this.finishStartup(windowId)
       case 'activate':
         return this.activateIn(windowId, c.entryId)
+      case 'listTabs':
+        return this.ui.tabList(windowId, this.tabList(b))
+      case 'goTo':
+        return this.goTo(windowId, c.entryId)
+      case 'listKeys': {
+        const keys = await this.bridge?.call<{ name: string; shortcut: string }[]>('commands').catch((e: unknown) => void this.log('commands', e))
+        return this.ui.keyList(windowId, keys ?? [])
+      }
       case 'close':
         // A pinned tab or an Essential only unloads (unpin it to close it),
         // and goes back to its own page, as in Zen.
@@ -1316,6 +1336,44 @@ export class GroveHost {
     await this.closeTabs(tabs.filter((t) => !this.closingWindows.has(this.tabWindow.get(t)!)))
     for (const w of affected) await this.afterLoss(w, { prefer: siblings.get(w), lost: entryIds })
     this.pushAll()
+  }
+
+  // The tab search's tabs: the Essentials, and every workspace's (the
+  // window's own first); a blank window's are its own only. Agents' and
+  // other blank windows' tabs aren't the user's to go to.
+  private tabList(b: Binding): TabListItem[] {
+    const item = (e: Entry, ws?: Workspace): TabListItem => ({
+      id: e.id,
+      title: e.title || e.url,
+      url: e.url,
+      favicon: e.favicon,
+      faviconData: this.tabOf.has(e.id) ? undefined : this.favicons?.get(e.url, e.favicon),
+      workspaceId: ws?.id,
+      workspace: ws?.name,
+      pinned: e.pinned,
+      live: this.tabOf.has(e.id),
+      lastActive: e.lastActive
+    })
+    const own = M.getWorkspace(this.model, b.workspaceId)
+    if (own.blank) return own.entries.map((e) => item(e, own))
+    const others = M.realWorkspaces(this.model).filter((w) => w.id !== own.id && !w.agent)
+    return [
+      ...this.model.essentials.map((e) => item(e)),
+      ...[own, ...others].flatMap((ws) => ws.entries.map((e) => item(e, ws)))
+    ]
+  }
+
+  // Goes to a tab the tab search picked: in its workspace, which the window
+  // switches to first if it shows another.
+  private async goTo(windowId: number, entryId: string): Promise<void> {
+    const b = this.bindWindow(windowId)
+    const ws = M.workspaceOfEntry(this.model, entryId)
+    if (ws && ws.id !== b.workspaceId) {
+      if (ws.blank || ws.agent || this.blankWs(b.workspaceId)) return
+      this.update((m) => M.withWorkspace(m, ws.id, (w) => ({ ...w, activeEntryId: entryId })))
+      return this.switchWorkspace(windowId, ws.id)
+    }
+    return this.activateIn(windowId, entryId)
   }
 
   private async switchWorkspace(windowId: number, workspaceId: string): Promise<void> {

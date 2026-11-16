@@ -8,24 +8,33 @@ import closeSvg from 'lucide-static/icons/x.svg'
 import { UNLOAD_CHOICES, type GroveSettings, type SyncStatus, type WindowState } from '../shared/protocol.ts'
 import { DEFAULT_SYNC_SERVER } from '../shared/sync-protocol.ts'
 import { send, subscribe } from './host-client'
+import { returnToPage, takeKeyboard } from './keyboard'
 import { svg } from './svg'
 
 const OPEN = 'grove-settings-open'
 
-export function openSettings(): void {
-  window.dispatchEvent(new Event(OPEN))
+// Opens the settings, or closes them if open. From the keyboard (Ctrl+,),
+// they take the keyboard, and give it back to the page when they close.
+export function openSettings(keyboard = false): void {
+  window.dispatchEvent(new CustomEvent(OPEN, { detail: keyboard }))
 }
 
 export function showSettings(main: () => HTMLElement | null): void {
   let view: SettingsView | undefined
   let latest: WindowState | undefined
-  window.addEventListener(OPEN, () => {
+  window.addEventListener(OPEN, (e) => {
     if (view) return view.close()
     const host = main()
     if (!host || !latest) return
-    view = new SettingsView(() => (view = undefined))
+    const keyboard = (e as CustomEvent<boolean>).detail === true
+    view = new SettingsView(() => {
+      view = undefined
+      if (keyboard) returnToPage()
+    })
     host.append(view.node)
     view.update(latest)
+    const opened = view
+    if (keyboard) takeKeyboard(() => opened.node.querySelector<HTMLElement>('.grove-settings-close')?.focus())
   })
   subscribe((s) => {
     latest = s
@@ -80,6 +89,7 @@ class SettingsView {
   // General.
   private readonly resume = toggle()
   private readonly debug = toggle()
+  private readonly tabNumbers = toggle()
   private readonly unloadAfter = select(UNLOAD_CHOICES.map((m) => [String(m), m ? duration(m) : 'Never']))
 
   constructor(onClose: () => void) {
@@ -264,6 +274,12 @@ class SettingsView {
         (v) => this.set({ unloadAfter: Number(v) })
       ),
       toggleRow(
+        'Number the tabs',
+        'Show each tab\'s number in the sidebar: Ctrl+1 to Ctrl+8 go to those tabs, Ctrl+9 to the last. Alt+H lists every keyboard shortcut.',
+        this.tabNumbers,
+        (on) => this.set({ tabNumbers: on })
+      ),
+      toggleRow(
         'Debug mode',
         'Keeps the last 30 seconds of Grove: a recording of its windows, its logs, and what you click and press in its sidebar and URL bar. Save bug report, in the ⋮ menu, saves them to Downloads, to send with a bug report.',
         this.debug,
@@ -360,6 +376,7 @@ class SettingsView {
     this.syncTabs.checked = s.settings.syncTabs === 'all'
     this.resume.checked = s.settings.resume
     this.debug.checked = s.settings.debug
+    this.tabNumbers.checked = s.settings.tabNumbers
     const ai = s.workersAi
     this.aiOff.hidden = !!ai.accountId
     this.aiOn.hidden = !ai.accountId

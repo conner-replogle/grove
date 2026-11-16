@@ -120,9 +120,14 @@ chrome.windows.onRemoved.addListener((windowId) => {
 // Zen's shortcut for a new blank window (Ctrl/Cmd+Shift+N): the host makes
 // it blank, as a window Grove asked for.
 // And for a private window, Zen's Ctrl/Cmd+Shift+P.
-chrome.commands.onCommand.addListener((command) => {
-  if (command === 'new-blank-window') void globalThis.grove.newWindow({ url: 'chrome://newtab/' })
-  if (command === 'new-private-window') void chrome.windows.create({ incognito: true })
+// Grove's other keyboard shortcuts (shared/keys.ts) go to the host, for the
+// window they were pressed in: the one whose tab Chrome passes (its active
+// one), else the last focused.
+chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command === 'new-blank-window') return void globalThis.grove.newWindow({ url: 'chrome://newtab/' })
+  if (command === 'new-private-window') return void chrome.windows.create({ incognito: true })
+  const windowId = tab?.windowId ?? (await chrome.windows.getLastFocused().catch(() => undefined))?.id
+  if (windowId !== undefined && !inOther(windowId)) emit({ type: 'key', command, windowId })
 })
 // The computer going idle (no input for a couple of minutes) or locked:
 // the host organizes tabs then (host/organize.ts).
@@ -334,6 +339,12 @@ globalThis.grove = {
   async snapshot() {
     const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] })
     return windows.map((w) => ({ id: w.id, focused: w.focused, incognito: w.incognito || undefined, tabs: w.tabs.map(tabInfo) }))
+  },
+  // The keys Grove's commands have now (the user may have changed them at
+  // chrome://extensions/shortcuts): [{ name, shortcut }].
+  async commands() {
+    const all = await chrome.commands.getAll()
+    return all.map((c) => ({ name: c.name, shortcut: c.shortcut ?? '' }))
   },
   async create({ windowId, url, active = true, requestId }) {
     if (requestId) {

@@ -688,3 +688,43 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   transition: opacity 0.1s ease-in-out, max-height 0.1s ease-in-out;
 }
 .reset-pin:hover + .titles > .sublabel { max-height: 10px; opacity: 0.6; }
+
+/* ---- Tab numbers (Ctrl+1–9) and keyboard navigation (Alt+S) ---- */
+.tab-number {
+  flex: none;
+  min-width: 16px;
+  margin-inline-start: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.5;
+  pointer-events: none;
+}
+/* Past Ctrl+8 and not the last (Ctrl+9): reached by Ctrl+Shift+A. */
+.tab-number.far { opacity: 0.28; }
+.tab.selected .tab-number { opacity: 0.75; }
+/* The close button takes its place under the pointer. */
+.tab:hover .tab-number { display: none; }
+.split-group > .tab .tab-number { display: none; }
+@container (min-width: 70px) {
+  .split-group > .tab:not(:hover) .tab-number { display: block; }
+}
+.essential .tab-number {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  z-index: 2;
+  min-width: 0;
+  margin: 0;
+  line-height: 1;
+  font-size: 9.5px;
+  opacity: 0.7;
+}
+:host([keyboard-nav]) [data-nav]:focus {
+  outline: 2px solid var(--zen-primary-color, Highlight);
+  outline-offset: -2px;
+}
+:host(:not([keyboard-nav])) [data-nav]:focus { outline: none; }
+.menu-item:focus-visible,
+.menu-item:focus { outline: none; background: var(--tab-background-color-hover); }

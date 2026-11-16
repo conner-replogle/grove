@@ -92,6 +92,8 @@ export interface GroveSettings {
   // Off unless the user turns it on: script in a logged-in page can do
   // anything the user could there.
   agentScripts: boolean
+  // Numbers beside the tabs in the sidebar, for Ctrl+1–9.
+  tabNumbers: boolean
 }
 export const DEFAULT_SETTINGS: GroveSettings = {
   syncTabs: 'all',
@@ -100,7 +102,8 @@ export const DEFAULT_SETTINGS: GroveSettings = {
   autoOrganize: false,
   debug: false,
   agents: true,
-  agentScripts: false
+  agentScripts: false,
+  tabNumbers: true
 }
 export const UNLOAD_CHOICES = [0, 5, 10, 20, 30, 60, 120]
 
@@ -268,9 +271,31 @@ export interface WindowState {
   debug?: DebugStatus
 }
 
+// A tab, as the tab search (Ctrl+Shift+A) lists it: an Essential (no
+// workspace) or any workspace's.
+export interface TabListItem {
+  id: string
+  title: string
+  url: string
+  favicon?: string
+  faviconData?: string
+  workspaceId?: string
+  workspace?: string
+  pinned: boolean
+  live: boolean
+  lastActive: number
+}
+
 export type HostCommand =
   | { type: 'hello' }
   | { type: 'activate'; entryId: string }
+  // The tab search: every tab it can go to (answered with UiSink.tabList),
+  // and going to one, in whichever workspace it is.
+  | { type: 'listTabs' }
+  | { type: 'goTo'; entryId: string }
+  // The keys Grove's shortcuts have now, for the cheat sheet (answered with
+  // UiSink.keyList).
+  | { type: 'listKeys' }
   // A pinned tab or an Essential only unloads.
   | { type: 'close'; entryId: string }
   // Closes an entry's page and keeps the entry; selecting it reopens it.

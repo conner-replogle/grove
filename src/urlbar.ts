@@ -20,6 +20,7 @@
 // gets it back with what was typed.
 import { addressText, keepEditsWhile, onAddressSet, setOwnText } from './address'
 import { onFocusUrlBar, onOpenNewTabSearch, send } from './host-client'
+import { takeKeyboard } from './keyboard'
 
 let holding = false
 // The URL bar is open: its field got focus and the user isn't done with it.
@@ -163,6 +164,17 @@ function openForNewTab(): void {
       claimKeyboard()
     }, delay)
   )
+}
+
+// Ctrl+L, Alt+D (Grove's keys, shared/keys.ts): the URL bar with the
+// keyboard and its address selected. Chrome's own Ctrl+L opens it but leaves
+// the keyboard with the page.
+export function focusUrlBarFromKeyboard(): void {
+  focusField()
+  takeKeyboard(() => {
+    focusField()
+    fieldInput()?.select()
+  })
 }
 
 // Focusing the field doesn't move Chrome's keyboard focus off a page; a

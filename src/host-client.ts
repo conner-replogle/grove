@@ -1,7 +1,7 @@
 // The UI's line to the Grove host (the launcher). The host pushes this
 // window's state through window.__groveHost.update(); the UI sends commands
 // through the groveHostCall binding the launcher installs in the page.
-import { UI_BINDING, UI_RECEIVER, type HistorySuggestion, type HostCommand, type WindowState } from '../shared/protocol.ts'
+import { UI_BINDING, UI_RECEIVER, type HistorySuggestion, type HostCommand, type TabListItem, type WindowState } from '../shared/protocol.ts'
 
 type Listener = (state: WindowState) => void
 
@@ -25,6 +25,29 @@ const suggestionListeners = new Set<(input: string, list: HistorySuggestion[]) =
 export function onSuggestions(fn: (input: string, list: HistorySuggestion[]) => void): void {
   suggestionListeners.add(fn)
 }
+const keyListeners = new Set<(command: string) => void>()
+const tabListListeners = new Set<(tabs: TabListItem[]) => void>()
+const keyListListeners = new Set<(keys: { name: string; shortcut: string }[]) => void>()
+
+// Calls `fn` with the keys Grove's commands have now (listKeys).
+export function onKeyList(fn: (keys: { name: string; shortcut: string }[]) => void): void {
+  keyListListeners.add(fn)
+}
+
+// Calls `fn` with each of Grove's keyboard shortcuts pressed in this window
+// (shared/keys.ts).
+export function onKey(fn: (command: string) => void): void {
+  keyListeners.add(fn)
+}
+
+// Calls `fn` with the tabs the host lists for the tab search (listTabs).
+export function onTabList(fn: (tabs: TabListItem[]) => void): void {
+  tabListListeners.add(fn)
+}
+
+// The latest state the host pushed.
+export const latestState = (): WindowState | undefined => last
+
 let last: WindowState | undefined
 
 ;(window as unknown as Record<string, unknown>)[UI_RECEIVER] = {
@@ -40,6 +63,15 @@ let last: WindowState | undefined
   },
   suggestions(input: string, list: HistorySuggestion[]) {
     suggestionListeners.forEach((l) => l(input, list))
+  },
+  key(command: string) {
+    keyListeners.forEach((l) => l(command))
+  },
+  tabList(tabs: TabListItem[]) {
+    tabListListeners.forEach((l) => l(tabs))
+  },
+  keyList(keys: { name: string; shortcut: string }[]) {
+    keyListListeners.forEach((l) => l(keys))
   }
 }
 

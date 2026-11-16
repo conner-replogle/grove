@@ -26,13 +26,17 @@ import { anchorAt } from './extensions-anchor'
 import { send, subscribe } from './host-client'
 import { openSettings } from './settings'
 import { svg } from './svg'
+import { deepActiveElement, menuKeys, returnToPage, takeKeyboard } from './keyboard'
+import { showKeyHelp } from './key-help'
+import { keyLabel } from '../shared/keys.ts'
+import keyboardSvg from 'lucide-static/icons/keyboard.svg'
 
 // About the width of Chrome's own app menu, so it opens rightward from the
 // button instead of off the window's left edge.
 const CHROME_MENU_REACH = 340
 
 const mac = navigator.platform.startsWith('Mac')
-const keys = (k: string): string => (mac ? k.replace('Ctrl+Shift+', '⇧⌘').replace('Ctrl+', '⌘') : k)
+const keys = (k: string): string => keyLabel(k, mac)
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] => {
   const node = document.createElement(tag)
@@ -64,15 +68,25 @@ export function showAppMenu(): HTMLElement {
     return state.workspace.entries.find((e) => e.id === id) ?? state.essentials.find((e) => e.id === id)
   }
 
-  const close = (): void => {
-    menu?.remove()
+  // Opened from the keyboard (Alt+F): it has the keyboard, and the page
+  // gets it back when the menu closes without opening anything that takes it.
+  let byKeyboard = false
+  const close = (back = true): void => {
+    if (!menu) return
+    menu.remove()
     menu = undefined
     button.classList.remove('open')
+    if (byKeyboard && back) returnToPage()
+    byKeyboard = false
   }
 
-  const open = (): void => {
+  const open = (keyboard = false): void => {
+    byKeyboard = keyboard
     menu = el('div', 'grove-app-menu')
     menu.addEventListener('pointerdown', (e) => e.stopPropagation())
+    menu.addEventListener('keydown', (e) => {
+      if (menu && menuKeys(e, [...menu.querySelectorAll<HTMLElement>('button')])) e.stopPropagation()
+    })
     button.classList.add('open')
     root()?.append(menu)
     // The page's zoom comes with its site info.
@@ -87,11 +101,16 @@ export function showAppMenu(): HTMLElement {
     b.append(svg(icon), el('span', 'grove-app-menu-label', label))
     if (shortcut) b.append(el('span', 'grove-app-menu-keys', keys(shortcut)))
     b.addEventListener('click', () => {
-      close()
-      run()
+      const keyboard = byKeyboard
+      // (What it opens takes the keyboard itself.)
+      close(!takesKeyboard.has(run))
+      if (keyboard && run === openSettings) openSettings(true)
+      else run()
     })
     return b
   }
+  // Items whose panels take the keyboard from a menu opened by it.
+  const takesKeyboard = new Set<() => void>([openSettings, showKeyHelp])
   const command = (c: HostCommand) => () => send(c)
   const page = (url: string) => command({ type: 'open', url, newTab: true })
 
@@ -122,11 +141,13 @@ export function showAppMenu(): HTMLElement {
       step(plusSvg, 'Zoom in', 1)
     )
 
+    // (A rebuild keeps the keyboard's place.)
+    const focusedLabel = menu.contains(deepActiveElement()) ? deepActiveElement()?.textContent : undefined
     menu.replaceChildren(
       item(squarePlusSvg, 'New tab', command({ type: 'newTab' }), 'Ctrl+T'),
       item(windowSvg, 'New window', command({ type: 'newWindow' }), 'Ctrl+N'),
-      item(windowSvg, 'New blank window', command({ type: 'newBlankWindow' })),
-      item(privateSvg, 'New private window', command({ type: 'newPrivateWindow' }), 'Ctrl+Shift+N'),
+      item(windowSvg, 'New blank window', command({ type: 'newBlankWindow' }), 'Ctrl+Shift+N'),
+      item(privateSvg, 'New private window', command({ type: 'newPrivateWindow' }), 'Ctrl+Shift+P'),
       el('div', 'grove-app-menu-separator'),
       item(historySvg, 'History', page('chrome://history'), 'Ctrl+H'),
       item(downloadSvg, 'Downloads', page('chrome://downloads'), mac ? '⌥⌘L' : 'Ctrl+J'),
@@ -138,13 +159,15 @@ export function showAppMenu(): HTMLElement {
       zoom,
       item(printerSvg, 'Print…', command({ type: 'print' }), 'Ctrl+P', !isPage),
       el('div', 'grove-app-menu-separator'),
-      item(settingsSvg, 'Grove settings', openSettings),
+      item(settingsSvg, 'Grove settings', openSettings, 'Ctrl+Comma'),
+      item(keyboardSvg, 'Keyboard shortcuts', showKeyHelp, 'Alt+H'),
       item(wrenchSvg, 'Chrome settings', page('chrome://settings')),
       ...(state?.debug
         ? [item(bugSvg, state.debug.saving ? 'Saving bug report…' : 'Save bug report', command({ type: 'debugSave' }), '', state.debug.saving)]
         : []),
       item(ellipsisSvg, 'More from Chrome…', chromeMenu)
     )
+    if (focusedLabel !== undefined) [...menu.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent === focusedLabel)?.focus()
     // Under the button, its left edge with the button's, kept in the window.
     const r = button.getBoundingClientRect()
     const width = menu.offsetWidth
@@ -158,6 +181,15 @@ export function showAppMenu(): HTMLElement {
     if (!chrome) return
     void anchorAt(button, 'kToolbarAppMenuButtonElementId', undefined, CHROME_MENU_REACH, chrome).then(() => chrome.click())
   }
+
+  // Alt+F: opens it with the keyboard on its first item.
+  addEventListener('grove-app-menu-open', () => {
+    if (menu) return close()
+    takeKeyboard(() => {
+      open(true)
+      menu?.querySelector<HTMLElement>('button:not(:disabled)')?.focus()
+    })
+  })
 
   // Closes on a press elsewhere, Escape, or the window losing focus.
   addEventListener(

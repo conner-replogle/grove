@@ -3,6 +3,7 @@
 // the tabs underneath are real Chrome tabs.
 import appCss from './styles/app.css'
 import panelsCss from './styles/panels.css'
+import keysCss from './styles/keys.css'
 import zenTokens from './zen/tokens.css'
 import searchboxCss from './styles/searchbox.css'
 import urlbarResultsCss from './zen/urlbar-results.css'
@@ -24,6 +25,7 @@ import { showStoreOffers } from './webstore'
 import { showTranslateButton } from './translate'
 import { suggestFromHistory } from './suggestions'
 import { closeAfterEnter, closeUrlBar, openUrlBarOnNewTab, watchUrlBarPlace } from './urlbar'
+import { handleKeys } from './keys'
 import './sidebar'
 
 declare global {
@@ -35,7 +37,7 @@ declare global {
 if (!window.__grove) {
   window.__grove = { version: 1 }
 
-  addStyles('webui-browser-app', zenTokens + appCss + panelsCss)
+  addStyles('webui-browser-app', zenTokens + appCss + panelsCss + keysCss)
   addStyles('webui-browser-searchbox', searchboxCss)
   addStyles('cr-searchbox-match', urlbarResultsCss)
   showDomainOnly()
@@ -58,6 +60,7 @@ if (!window.__grove) {
   showSitePanel()
   showSplitView()
   recordDebugInput()
+  handleKeys()
 
   // Webium routes every mousedown in the tab strip into its drag code,
   // which assumes a horizontal strip (and, fed vertical positions, can ask

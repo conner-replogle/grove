@@ -1,0 +1,149 @@
+/* The keyboard's panels: the tab search (Ctrl+Shift+A) and the cheat
+   sheet (Alt+H). Over the whole window. */
+
+.grove-app-menu-item:focus-visible,
+.grove-app-menu-item:focus { outline: none; background: var(--toolbarbutton-background-color-hover); }
+
+.grove-tab-search-backdrop,
+.grove-keys-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  justify-items: center;
+  align-items: start;
+  padding: 12vh 20px 20px;
+  background: light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.4));
+  animation: grove-fade 120ms ease-out;
+}
+.grove-keys-backdrop { align-items: center; padding-top: 20px; }
+
+.grove-tab-search,
+.grove-keys {
+  color: light-dark(#1f1f1f, #eeeeee);
+  background: light-dark(#ffffff, #242424);
+  border: 1px solid var(--divider-color);
+  border-radius: 14px;
+  box-shadow: var(--zen-big-shadow);
+  font-size: 13px;
+}
+
+/* ---- Tab search ---- */
+.grove-tab-search {
+  width: min(620px, 100%);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.grove-tab-search-input {
+  flex: none;
+  height: 46px;
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--divider-color);
+  font: inherit;
+  font-size: 15px;
+  color: inherit;
+  background: transparent;
+  outline: none;
+}
+.grove-tab-search-list { overflow-y: auto; padding: 6px; }
+.grove-tab-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  cursor: default;
+}
+.grove-tab-search-row.selected { background: color-mix(in srgb, var(--ws-color, #888) 22%, transparent); }
+.grove-tab-search-row.unloaded .grove-tab-search-text { opacity: 0.65; }
+.grove-tab-search-number {
+  flex: none;
+  width: 20px;
+  text-align: end;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.5;
+}
+.grove-tab-search-favicon { flex: none; width: 16px; height: 16px; object-fit: contain; }
+.grove-tab-search-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.grove-tab-search-title,
+.grove-tab-search-url { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.grove-tab-search-url { font-size: 11.5px; opacity: 0.55; }
+.grove-tab-search-where {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.grove-tab-search-empty { padding: 14px; opacity: 0.6; text-align: center; }
+
+/* ---- Cheat sheet ---- */
+.grove-keys {
+  width: min(980px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  padding: 18px 22px;
+  outline: none;
+  animation: grove-panel-up 120ms ease-out;
+}
+.grove-keys-head { display: flex; align-items: center; margin-bottom: 8px; }
+.grove-keys-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 600; }
+.grove-keys-close {
+  width: 28px;
+  height: 28px;
+  padding: 5px;
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+}
+.grove-keys-close:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.grove-keys-columns { columns: 2 380px; column-gap: 32px; }
+.grove-keys-section { break-inside: avoid; margin: 10px 0 14px; }
+.grove-keys-section h3 {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.6;
+}
+.grove-keys-row { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; }
+.grove-keys-kbd { flex: none; width: 215px; display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }
+.grove-keys-kbd kbd {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font: 11.5px/1.5 ui-monospace, monospace;
+  white-space: nowrap;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+.grove-keys-or { font-size: 11px; opacity: 0.5; }
+.grove-keys-what { flex: 1; line-height: 1.4; }
+.grove-keys-foot {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider-color);
+  font-size: 12px;
+  opacity: 0.8;
+}
+.grove-keys-foot span { flex: 1; }
+.grove-keys-link {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--divider-color);
+  border-radius: 7px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+}
+.grove-keys-link:hover,
+.grove-keys-link:focus-visible { background: color-mix(in srgb, currentColor 9%, transparent); outline: none; }

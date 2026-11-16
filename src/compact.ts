@@ -34,6 +34,17 @@ function setHidden(hidden: boolean): void {
   for (const l of listeners) l()
 }
 
+// Hides the sidebar, or keeps it open again (the button, Ctrl+Shift+S).
+export function toggleSidebar(): void {
+  setHidden(!sidebarHidden())
+}
+
+// While the keyboard is in the hidden sidebar (Alt+S, a tab's menu), it
+// stays out over the page, as it does under the pointer.
+export function holdSidebarOut(on: boolean): void {
+  dispatchEvent(new CustomEvent('grove-sidebar-hold', { detail: on }))
+}
+
 // The button at the start of the sidebar's top row, where Zen has it:
 // hides the sidebar, or keeps it open again.
 export function sidebarToggle(): HTMLElement {
@@ -46,7 +57,7 @@ export function sidebarToggle(): HTMLElement {
   }
   update()
   addEventListener('grove-sidebar-hidden', update)
-  button.addEventListener('click', () => setHidden(!sidebarHidden()))
+  button.addEventListener('click', toggleSidebar)
   return button
 }
 
@@ -91,13 +102,20 @@ export function compactMode(app: HTMLElement): HTMLElement {
     const box = sidebar()
     return path.includes(edge) || (!!box && path.includes(box))
   }
+  // Out while the keyboard is in it (holdSidebarOut).
+  let held = false
+  addEventListener('grove-sidebar-hold', (e) => {
+    held = (e as CustomEvent<boolean>).detail
+    if (held && app.classList.contains('grove-compact')) peek(true)
+    else if (!held) hideLater()
+  })
   // Goes once the pointer is off it, but not while its URL bar is open.
   const hideLater = (): void => {
-    if (!app.classList.contains('grove-peek')) return
+    if (!app.classList.contains('grove-peek') || held) return
     clearTimeout(leave)
     leave = setTimeout(() => {
       leave = undefined
-      if (inside || sidebar()?.matches(':has(#address:focus-within)')) return
+      if (inside || held || sidebar()?.matches(':has(#address:focus-within)')) return
       peek(false)
     }, KEEP_MS)
   }
