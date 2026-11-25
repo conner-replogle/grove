@@ -51,15 +51,31 @@ const wrapped = new WeakSet<object>()
 
 export function suggestFromHistory(): void {
   suggestWhenEmptied()
-  // The rows open and remove their matches with a handler of their own
-  // (the same browser handler, not the searchbox's pageHandler()): it goes
-  // through Grove's wrapper too.
+  // The rows open and remove their matches with a handler of their own.
+  // In Chromium 155 that's a separate connection to the browser, one that
+  // never ran the URL bar's query: the browser finds no such match and a
+  // clicked row opens nothing (Enter, through the searchbox, worked). So
+  // the rows use the searchbox's handler, through Grove's wrapper; until
+  // the searchbox is wired, their own (wrapped too).
   patchMethod<[], void, Element & { pageHandler_?: Handler }>('cr-searchbox-match', 'connectedCallback', function (original) {
     original()
-    if (this.pageHandler_ && wrapHandler && !wrapped.has(this.pageHandler_)) {
-      this.pageHandler_ = wrapHandler(this.pageHandler_)
-      wrapped.add(this.pageHandler_)
-    }
+    if (Object.getOwnPropertyDescriptor(this, 'pageHandler_')?.get) return
+    let own = this.pageHandler_
+    Object.defineProperty(this, 'pageHandler_', {
+      configurable: true,
+      get: () => {
+        const box = searchbox() as unknown as Box | null
+        if (box && wired.has(box)) return box.pageHandler()
+        if (own && wrapHandler && !wrapped.has(own)) {
+          own = wrapHandler(own)
+          wrapped.add(own)
+        }
+        return own
+      },
+      set: (h: Handler | undefined) => {
+        own = h
+      }
+    })
   })
   let latest: { input: string; list: HistorySuggestion[] } | undefined
   let box: Box | undefined
