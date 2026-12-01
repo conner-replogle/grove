@@ -440,6 +440,31 @@ webui-browser-bookmark-bar { display: none !important; }
   -webkit-app-region: drag;
 }
 :host(.grove-mac) { --grove-titlebar-h: 30px; }
+/* (Not under the sidebar while it floats over the page: its own empty
+ * space moves the window then, and its top row's buttons stay buttons.) */
+:host(.grove-mac.grove-compact.grove-peek) .grove-titlebar { left: calc(var(--sep) + var(--sidebar-w)); }
+
+/* ---- Moving the window (macOS) ----
+ * Chrome moves the window from any part of the UI marked app-region: drag,
+ * as from a title bar (and a double click there zooms it, as the system
+ * setting says). On macOS the sidebar's empty space does, as in Zen:
+ * around its top row's buttons, between and below its rows, its foot.
+ * Every other element is marked no-drag: Chrome takes the regions in page
+ * order, each later one cutting into or adding to those before, so a
+ * button, a menu or a panel drawn over the sidebar stays clickable. Webium
+ * only made its tab strip's title bar draggable, which Grove replaced.
+ * The sidebar's own rows are in sidebar.css. None of it while the URL bar
+ * is open (main.ts: .grove-urlbar-open): its suggestions drop over the
+ * sidebar from inside other components' shadow roots. (app-region takes no
+ * var(): Chrome reads one as no-drag.) */
+:host(.grove-mac) * {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+:host(.grove-mac:not(.grove-urlbar-open)) :is(#topContainer, #searchBar, .titlebarDiv, .tabstripDiv, grove-sidebar) {
+  app-region: drag;
+  -webkit-app-region: drag;
+}
 /* The URL bar still opens with the sidebar hidden, centered over the
  * window as for a new tab. (A hidden field couldn't take focus, and the
  * sidebar's translate would carry the fixed panel off screen.) */

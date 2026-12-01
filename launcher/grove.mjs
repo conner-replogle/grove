@@ -555,6 +555,10 @@ const host = new GroveHost(
       const back = 'const [el, s, e, d] = window.__groveSelection ?? []; delete window.__groveSelection; el?.setSelectionRange(s, e, d)'
       await cdp.send('Runtime.evaluate', { expression: back }, sessionId)
     },
+    unzoom(windowId) {
+      const sessionId = sessionOfWindow(windowId)
+      if (sessionId) cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }, sessionId).catch(() => {})
+    },
     // A click from DevTools goes through Chrome's input handling like a real
     // one, which is what gives the window's UI the keyboard back from a page.
     async click(windowId, x, y) {

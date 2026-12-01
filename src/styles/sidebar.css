@@ -20,6 +20,23 @@
 }
 button { font: inherit; color: inherit; border: 0; background: none; padding: 0; }
 
+/* Moving the window (macOS; see app.css): the sidebar's empty space moves
+ * it, its rows and buttons don't. The list moves it only while it doesn't
+ * scroll: its scroll bar would be in the region. Not while a menu or the
+ * editor is open (anything after .body), so a click beside it closes it,
+ * nor while the URL bar is. */
+:host-context(.grove-mac) * {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+:host-context(.grove-mac:not(.grove-urlbar-open)) .body:not(:has(~ *)),
+:host-context(.grove-mac:not(.grove-urlbar-open))
+  .body:not(:has(~ *))
+  :is(.scroll:not(.overflowing), .essentials, .pinned-separator, .foot, .workspace-switcher) {
+  app-region: drag;
+  -webkit-app-region: drag;
+}
+
 .scroll {
   flex: 1;
   min-height: 0;

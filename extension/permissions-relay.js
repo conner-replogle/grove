@@ -128,3 +128,24 @@ if (window === window.top) {
   } catch {}
   addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(tell)), { once: true })
 }
+
+// ---- Pinch to zoom ----
+// Webium shows each page inside the window's UI, itself a page, and Chrome
+// gives a trackpad pinch the page doesn't use to the outermost page: the
+// whole window, Grove's UI and all, grows. So a pinch over a page zooms
+// the page instead, as Chrome's zoom (Cmd+Plus) does. Chrome tells pages
+// of a pinch with wheel events that have ctrlKey set, deltaY being
+// -100·ln(scale); taking them (preventDefault) keeps the pinch from Chrome.
+// A page that uses pinches itself (a map) has taken them first, and a
+// mouse wheel's Ctrl+scroll (whole notches) is left to Chrome. This
+// listener is on the window, so the page's own run before it.
+addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.ctrlKey || e.defaultPrevented || !e.cancelable || e.deltaMode !== 0) return
+    if (Number.isInteger(e.deltaY) && Math.abs(e.deltaY) >= 50) return
+    e.preventDefault()
+    if (e.deltaY) chrome.runtime.sendMessage({ groveZoomBy: Math.exp(-e.deltaY / 100) }).catch(() => {})
+  },
+  { passive: false }
+)

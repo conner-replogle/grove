@@ -382,6 +382,11 @@ export type HostCommand =
   // keyboard focus from the page to the window's UI. Focusing the field
   // from script doesn't.
   | { type: 'claimKeyboard'; x: number; y: number }
+  // The window's UI was zoomed (a pinch Grove didn't catch): the host sets
+  // it back.
+  | { type: 'unzoomUi' }
+  // A trackpad pinch over the page (main.ts): zoom it by this factor.
+  | { type: 'pinchZoom'; by: number }
   // The URL bar's text changed: the host answers with history suggestions
   // (UiSink.suggestions).
   | { type: 'suggest'; input: string }

@@ -73,6 +73,12 @@ class GroveSidebar extends HTMLElement {
   // Digits typed in the sidebar, for a tab number past 9.
   private typed = ''
   private typedTimer?: ReturnType<typeof setTimeout>
+  // Marks the list .overflowing while it scrolls (sidebar.css: then it
+  // doesn't move the window, as its scroll bar is in it).
+  private readonly overflow = new ResizeObserver(([e]) => {
+    const scroll = e?.target as HTMLElement | undefined
+    scroll?.classList.toggle('overflowing', scroll.scrollHeight > scroll.clientHeight)
+  })
 
   connectedCallback(): void {
     const sheet = new CSSStyleSheet()
@@ -187,6 +193,8 @@ class GroveSidebar extends HTMLElement {
     this.body.replaceChildren(...[scroll, updateNotice(s.update), this.foot(s)].filter((n): n is HTMLElement => !!n))
     this.rendering = false
     scroll.scrollTop = scrollTop
+    this.overflow.disconnect()
+    this.overflow.observe(scroll)
     if (field && !field.isConnected) this.renaming = undefined
     else if (typing) field?.focus()
     else if (this.nav && !this.menu && !this.editor) this.focusNav()

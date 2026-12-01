@@ -75,6 +75,8 @@ export interface UiSink {
   suggestions(windowId: number, input: string, suggestions: HistorySuggestion[]): void
   // A left click at (x, y) in the window's UI, as the user's own would be.
   click(windowId: number, x: number, y: number): void
+  // The window's UI back at its own size, after a pinch scaled it.
+  unzoom(windowId: number): void
   // What has the window's keyboard, the UI or its page (see agentInput),
   // and giving it back to that.
   keyboard(windowId: number): Promise<KeyboardHolder | undefined>
@@ -801,6 +803,11 @@ export class GroveHost {
         return this.workersAi?.set(c.accountId, c.token)
       case 'clearWorkersAi':
         return this.workersAi?.clear()
+      case 'pinchZoom': {
+        const tabId = b.activeEntryId ? this.tabOf.get(b.activeEntryId) : undefined
+        if (tabId === undefined || !(c.by > 0)) return
+        return void (await this.bridge?.call('pinchZoom', { tabId, by: c.by }).catch((e: unknown) => this.log('pinchZoom', e)))
+      }
       case 'translate': {
         const tabId = b.activeEntryId ? this.tabOf.get(b.activeEntryId) : undefined
         return tabId === undefined ? undefined : this.translation?.toggle(tabId)
@@ -819,6 +826,8 @@ export class GroveHost {
         return void (await this.bridge?.call('clearDownloads').catch(() => {}))
       case 'claimKeyboard':
         return this.ui.click(windowId, c.x, c.y)
+      case 'unzoomUi':
+        return this.ui.unzoom(windowId)
       case 'suggest':
         // An empty URL bar gets the most frecent pages.
         return this.ui.suggestions(windowId, c.input, c.input.trim() ? this.history.suggest(c.input) : this.history.recent())

@@ -162,6 +162,44 @@ const KINDS = new Set([
 // person flip between allow and block).
 // Chrome's zoom levels (zoom::kPresetZoomFactors).
 const ZOOM_LEVELS = [0.25, 1 / 3, 0.5, 2 / 3, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5]
+// A pinch over a page (permissions-relay.js) zooms it by each step's
+// factor, from the zoom it had when the pinch began; Chrome's own zoom
+// levels' limits. Steps come quicker than Chrome zooms, so they gather
+// while a zoom is under way.
+const pinches = new Map()
+chrome.runtime.onMessage.addListener((message, sender) => {
+  const by = message?.groveZoomBy
+  const tabId = sender.tab?.id
+  if (typeof by !== 'number' || !(by > 0) || tabId === undefined) return
+  pinchZoom(tabId, by)
+})
+function pinchZoom(tabId, by) {
+  let pinch = pinches.get(tabId)
+  if (!pinch) {
+    pinch = { by: 1, running: false }
+    pinches.set(tabId, pinch)
+  }
+  pinch.by *= by
+  if (!pinch.running) void zoomByPinch(tabId, pinch)
+}
+async function zoomByPinch(tabId, pinch) {
+  pinch.running = true
+  try {
+    pinch.zoom ??= await chrome.tabs.getZoom(tabId)
+    while (pinch.by !== 1) {
+      pinch.zoom = Math.min(ZOOM_LEVELS.at(-1), Math.max(ZOOM_LEVELS[0], pinch.zoom * pinch.by))
+      pinch.by = 1
+      await chrome.tabs.setZoom(tabId, pinch.zoom)
+    }
+  } catch {
+    pinches.delete(tabId)
+    return
+  }
+  pinch.running = false
+  // A pinch a moment later is a new one: it starts from the zoom then.
+  clearTimeout(pinch.done)
+  pinch.done = setTimeout(() => pinches.get(tabId) === pinch && !pinch.running && pinches.delete(tabId), 1000)
+}
 const SITE_SETTINGS = ['notifications', 'location', 'camera', 'microphone', 'clipboard', 'popups', 'sound', 'javascript', 'images']
 const permissionRequests = new Map()
 let nextPermission = 1
@@ -645,6 +683,10 @@ globalThis.grove = {
       : step > 0 ? (ZOOM_LEVELS.find((z) => z > now + 0.001) ?? ZOOM_LEVELS.at(-1))
       : (ZOOM_LEVELS.findLast((z) => z < now - 0.001) ?? ZOOM_LEVELS[0])
     await chrome.tabs.setZoom(tabId, next)
+  },
+  // A pinch over the window's page that reached Grove's UI (main.ts).
+  pinchZoom({ tabId, by }) {
+    pinchZoom(tabId, by)
   },
   // Opens Chrome's print preview for the page.
   async print(tabId) {

@@ -26,6 +26,7 @@ import { showTranslateButton } from './translate'
 import { suggestFromHistory } from './suggestions'
 import { closeAfterEnter, closeUrlBar, openUrlBarOnNewTab, watchUrlBarPlace } from './urlbar'
 import { handleKeys } from './keys'
+import { send } from './host-client'
 import './sidebar'
 
 declare global {
@@ -58,6 +59,7 @@ if (!window.__grove) {
   showStoreOffers(main)
   showTranslateButton()
   showSitePanel()
+  keepUiUnzoomed()
   showSplitView()
   recordDebugInput()
   handleKeys()
@@ -138,6 +140,13 @@ function keepSidebarMounted(): void {
     const root = app.shadowRoot!
     // macOS draws its window controls over the sidebar's top left.
     if (navigator.platform.startsWith('Mac')) app.classList.add('grove-mac')
+    // While the URL bar is open nothing moves the window (app.css): its
+    // suggestions drop over the sidebar.
+    const urlBarOpen = (): void => {
+      app.classList.toggle('grove-urlbar-open', !!root.querySelector('#address:focus-within'))
+    }
+    root.addEventListener('focusin', urlBarOpen)
+    root.addEventListener('focusout', () => setTimeout(urlBarOpen, 0))
     new MutationObserver(() => mount()).observe(root, { childList: true, subtree: true })
     // Grove's bundled Chromium keeps Webium's app hidden until this
     // (scripts/webium-pak.mjs), so its own UI never shows first.
@@ -161,5 +170,36 @@ function closeUrlBarAfterUse(): void {
     if (inUrlBar(e) && e.composedPath().some((n) => n instanceof Element && n.tagName === 'CR-SEARCHBOX-MATCH')) {
       setTimeout(closeUrlBar, 0)
     }
+  })
+}
+
+// A trackpad pinch must zoom the page, never Grove's UI. Webium shows each
+// page inside the window's UI, itself a page, and Chrome gives a pinch
+// nobody takes to the outermost page: the whole window grows. Pages are
+// told of a pinch with wheel events that have ctrlKey set (deltaY being
+// -100·ln(scale)); taking the first (preventDefault) keeps the pinch from
+// Chrome. Over a page, the bridge takes them there (permissions-relay.js);
+// those that reach the UI are taken here, and over the page area become
+// the page's zoom. A mouse's Ctrl+scroll (whole notches) is left alone.
+// If the UI still grows (a pinch nothing caught), the host sets it back.
+function keepUiUnzoomed(): void {
+  addEventListener(
+    'wheel',
+    (e) => {
+      if (!e.ctrlKey || !e.cancelable || e.deltaMode !== 0) return
+      if (Number.isInteger(e.deltaY) && Math.abs(e.deltaY) >= 50) return
+      e.preventDefault()
+      const overPage = e.composedPath().some((n) => n instanceof Element && (n.id === 'main' || n.tagName === 'CONTENT-REGION'))
+      if (overPage && e.deltaY) send({ type: 'pinchZoom', by: Math.exp(-e.deltaY / 100) })
+    },
+    { passive: false, capture: true }
+  )
+  const viewport = window.visualViewport
+  let asked = false
+  viewport?.addEventListener('resize', () => {
+    if (viewport.scale === 1 || asked) return
+    asked = true
+    send({ type: 'unzoomUi' })
+    setTimeout(() => (asked = false), 100)
   })
 }
