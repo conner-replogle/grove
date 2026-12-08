@@ -1,8 +1,9 @@
 // Zen's compact mode: the sidebar can be hidden, giving the page the whole
 // window. It slides back over the page while the pointer rests on the
-// window's left edge, and goes again once the pointer leaves it. Like the
-// sidebar's width, the choice is shared by every window and kept across
-// restarts.
+// window's left edge, and goes again once the pointer leaves it. The choice
+// belongs to the window: each window's UI is its own document, and the state
+// is kept in its sessionStorage so a reloaded UI (hot reload) keeps it, while
+// other windows and new ones are untouched.
 import panelCloseSvg from 'lucide-static/icons/panel-left-close.svg'
 import panelOpenSvg from 'lucide-static/icons/panel-left-open.svg'
 import { svg } from './svg'
@@ -19,7 +20,7 @@ const listeners = new Set<() => void>()
 
 export function sidebarHidden(): boolean {
   try {
-    return localStorage.getItem(KEY) === '1'
+    return sessionStorage.getItem(KEY) === '1'
   } catch {
     return false
   }
@@ -27,10 +28,9 @@ export function sidebarHidden(): boolean {
 
 function setHidden(hidden: boolean): void {
   try {
-    if (hidden) localStorage.setItem(KEY, '1')
-    else localStorage.removeItem(KEY)
+    if (hidden) sessionStorage.setItem(KEY, '1')
+    else sessionStorage.removeItem(KEY)
   } catch {}
-  // localStorage's storage event only reaches the other windows.
   for (const l of listeners) l()
 }
 
@@ -63,7 +63,7 @@ export function sidebarToggle(): HTMLElement {
 
 // Sets up compact mode on `app` (webui-browser-app) and returns the strip
 // along the window's left edge that shows the hidden sidebar, to put in its
-// grid. Windows get a `grove-sidebar-hidden` event when it changes.
+// grid. The window gets a `grove-sidebar-hidden` event when it changes.
 export function compactMode(app: HTMLElement): HTMLElement {
   const edge = document.createElement('div')
   edge.className = 'grove-compact-edge'
@@ -79,9 +79,6 @@ export function compactMode(app: HTMLElement): HTMLElement {
     dispatchEvent(new Event('grove-sidebar-hidden'))
   }
   listeners.add(apply)
-  addEventListener('storage', (e) => {
-    if (e.key === KEY) apply()
-  })
   apply()
 
   // Opening needs the pointer to rest on the edge for a moment, so passing
