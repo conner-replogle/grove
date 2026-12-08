@@ -98,7 +98,7 @@ export const pinsAssetName = (version: string): string => `grove-${version.repla
 export const currentPlatform = (): string =>
   `${{ darwin: 'macos', win32: 'windows' }[process.platform as string] ?? 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
 
-// What a bundle ships: its bundle.json (scripts/bundle.mjs).
+// What a bundle ships: its bundle.json (scripts/bundle.ts).
 export interface BundleInfo {
   version: string
   chromium: string
@@ -121,8 +121,10 @@ export function skippedVersion(appDir: string): string | undefined {
 }
 
 // Where a bundle keeps bundle.json: at its top, or in Grove.app's Resources.
-const bundleInfoPath = (bundle: string): string =>
-  bundle.endsWith('.app') ? join(bundle, 'Contents/Resources/bundle.json') : join(bundle, 'bundle.json')
+const bundleInfoPath = (bundle: string): string => {
+  const clean = bundle.replace(/[\\/]+$/, '')
+  return clean.endsWith('.app') ? join(clean, 'Contents/Resources/bundle.json') : join(clean, 'bundle.json')
+}
 
 export function readBundleInfo(bundle: string): BundleInfo | undefined {
   try {
@@ -146,6 +148,7 @@ export class Updater {
   private readonly releaseKey: string
   private latest?: Release
   private state: UpdateStatus
+  private startupTimer?: ReturnType<typeof setTimeout>
   private timer?: ReturnType<typeof setInterval>
   // The last look at GitHub: under way, when it finished, what went wrong.
   private checking = false
@@ -154,7 +157,8 @@ export class Updater {
 
   constructor(o: UpdaterOptions) {
     this.appDir = o.appDir
-    this.bundleDir = o.bundleDir && readBundleInfo(o.bundleDir) ? o.bundleDir : undefined
+    const cleanBundle = o.bundleDir?.replace(/[\\/]+$/, '')
+    this.bundleDir = cleanBundle && readBundleInfo(cleanBundle) ? cleanBundle : undefined
     this.platform = o.platform ?? currentPlatform()
     this.repo = process.env.GROVE_UPDATE_REPO ?? o.repo ?? 'conner-replogle/grove'
     this.api = (process.env.GROVE_UPDATE_API ?? o.api ?? 'https://api.github.com').replace(/\/$/, '')
@@ -172,12 +176,16 @@ export class Updater {
 
   // Checks a minute after launch, then every six hours.
   start(): void {
-    setTimeout(() => void this.check(), 60_000)
+    this.stop()
+    this.startupTimer = setTimeout(() => void this.check(), 60_000)
     this.timer = setInterval(() => void this.check(), 6 * HOUR)
   }
 
   stop(): void {
+    clearTimeout(this.startupTimer)
+    this.startupTimer = undefined
     clearInterval(this.timer)
+    this.timer = undefined
   }
 
   async check(): Promise<void> {
@@ -190,10 +198,15 @@ export class Updater {
       // Not a release this copy rolled back from (it didn't start here).
       const skipped = skippedVersion(this.appDir)
       const order = release ? compareVersions(release.tag_name, this.current) : -1
+      const isSkipped = !!(release && skipped && compareVersions(release.tag_name, skipped) === 0)
+      if (!release || isSkipped) {
+        if (this.state.state !== 'none') this.set({ state: 'none' })
+        return
+      }
       // The release this copy runs, but with a newer start script than the
       // installed bundle has (bundles before fingerprints, or a start
       // script fixed since): its whole bundle, so the fix gets here.
-      if (release && order === 0 && (await this.staleBundle(release))) {
+      if (order === 0 && (await this.staleBundle(release))) {
         this.latest = release
         this.set({
           state: 'available',
@@ -203,7 +216,7 @@ export class Updater {
         })
         return
       }
-      if (!release || order <= 0 || (skipped && compareVersions(release.tag_name, skipped) === 0)) {
+      if (order <= 0) {
         if (this.state.state !== 'none') this.set({ state: 'none' })
         return
       }
@@ -230,7 +243,7 @@ export class Updater {
   // at the next start.
   async install(): Promise<void> {
     const release = this.latest
-    if (!release || !this.installed || this.state.state === 'downloading') return
+    if (!release || !this.installed || this.state.state === 'downloading' || this.state.state === 'ready') return
     const version = release.tag_name.replace(/^v/, '')
     this.set({ state: 'downloading' })
     // Beside the app (the same disk; /tmp is often a small tmpfs).
@@ -270,7 +283,10 @@ export class Updater {
     const asset = release.assets.find((a) => a.name === pinsAssetName(release.tag_name))
     if (!have || !asset || !this.installed) return false
     try {
-      const res = await fetch(asset.url, { headers: { ...(await this.headers()), Accept: 'application/octet-stream' } })
+      const res = await fetch(asset.url, {
+        headers: { ...(await this.headers()), Accept: 'application/octet-stream' },
+        signal: AbortSignal.timeout(30_000)
+      })
       if (!res.ok) return false
       const want = (await res.json()) as Partial<BundleInfo>
       const family = familyOf(this.platform)
@@ -289,7 +305,7 @@ export class Updater {
       rmSync(staged, { recursive: true, force: true })
       mkdirSync(staged, { recursive: true })
       await run('tar', ['-xzf', file, '-C', staged])
-      for (const needed of ['launcher/grove.mjs', 'dist/grove-ui.js', 'host/host.ts', 'extension/manifest.json']) {
+      for (const needed of ['launcher/grove.ts', 'dist/grove-ui.js', 'host/host.ts', 'dist/extension/manifest.json']) {
         if (!existsSync(join(staged, needed))) throw new Error(`the release is missing ${needed}`)
       }
       if (compareVersions(readVersion(staged), version) !== 0) throw new Error('the release tarball has another version')
@@ -297,7 +313,14 @@ export class Updater {
       const old = `${this.appDir}.old`
       rmSync(old, { recursive: true, force: true })
       renameSync(this.appDir, old)
-      renameSync(staged, this.appDir)
+      try {
+        renameSync(staged, this.appDir)
+      } catch (swapErr) {
+        try {
+          renameSync(old, this.appDir)
+        } catch {}
+        throw swapErr
+      }
       this.log(`installed Grove ${version}; it runs at the next start`)
     } catch (e) {
       rmSync(staged, { recursive: true, force: true })
@@ -402,7 +425,10 @@ export class Updater {
   }
 
   private async fetchLatest(): Promise<Release | undefined> {
-    const res = await fetch(`${this.api}/repos/${this.repo}/releases/latest`, { headers: await this.headers() })
+    const res = await fetch(`${this.api}/repos/${this.repo}/releases/latest`, {
+      headers: await this.headers(),
+      signal: AbortSignal.timeout(30_000)
+    })
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const release = (await res.json()) as Release
@@ -432,5 +458,5 @@ function readVersion(dir: string): string {
   }
 }
 
-// The directory above a file in the app (launcher/grove.mjs -> the app).
+// The directory above a file in the app (launcher/grove.ts -> the app).
 export const appDirOf = (file: string): string => dirname(dirname(file))

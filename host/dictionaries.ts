@@ -8,7 +8,7 @@
 // language (components/spellcheck/common/spellcheck_common.cc). English's
 // changes across Chromium versions, so both recent ones are fetched; Chrome
 // reads the one it wants.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const SERVER = 'https://redirector.gvt1.com/edgedl/chrome/dict/'
@@ -39,9 +39,20 @@ const VERSIONS: Record<string, string[]> = {
   gl: ['-1-0']
 }
 
+function canonicalLanguage(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!/^[A-Za-z0-9-]+$/.test(trimmed)) return undefined
+  const parts = trimmed.split('-')
+  return parts
+    .map((p, i) => (i === 0 ? p.toLowerCase() : i === 1 && p.length === 2 ? p.toUpperCase() : p))
+    .join('-')
+}
+
 // The dictionary files a spell check language needs (Chrome wants one).
 export function dictionaryFiles(language: string): string[] {
-  const region = REGION[language] ?? language
+  const canonical = canonicalLanguage(language)
+  if (!canonical) return []
+  const region = REGION[canonical] ?? REGION[canonical.toLowerCase()] ?? canonical
   return (VERSIONS[region] ?? ['-3-0']).map((v) => `${region}${v}.bdic`)
 }
 
@@ -53,9 +64,9 @@ export function spellcheckLanguages(profile: string): string[] {
       spellcheck?: { dictionaries?: string[] }
       intl?: { selected_languages?: string }
     }
-    const list = prefs.spellcheck?.dictionaries?.filter(Boolean)
+    const list = prefs.spellcheck?.dictionaries?.map((s) => s.trim()).filter(Boolean)
     if (list?.length) return list
-    const first = prefs.intl?.selected_languages?.split(',')[0]
+    const first = prefs.intl?.selected_languages?.split(',')[0]?.trim()
     if (first) return [first]
   } catch {
     // A new profile.
@@ -71,7 +82,8 @@ export async function fetchDictionaries(
 ): Promise<string[]> {
   const dir = join(profile, 'Dictionaries')
   const fetched: string[] = []
-  for (const file of spellcheckLanguages(profile).flatMap(dictionaryFiles)) {
+  const files = [...new Set(spellcheckLanguages(profile).flatMap(dictionaryFiles))]
+  for (const file of files) {
     if (existsSync(join(dir, file))) continue
     try {
       const res = await get(SERVER + file.toLowerCase(), { signal: AbortSignal.timeout(60_000) })
@@ -81,7 +93,9 @@ export async function fetchDictionaries(
       // A Chrome dictionary starts "BDic".
       if (data.toString('latin1', 0, 4) !== 'BDic') throw new Error('not a dictionary')
       mkdirSync(dir, { recursive: true })
-      writeFileSync(join(dir, file), data)
+      const tmp = join(dir, `${file}.tmp`)
+      writeFileSync(tmp, data)
+      renameSync(tmp, join(dir, file))
       fetched.push(file)
     } catch (e) {
       log(`dictionary ${file}:`, (e as Error).message)

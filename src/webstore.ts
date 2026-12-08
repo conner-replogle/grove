@@ -9,25 +9,57 @@ import type { StoreOffer } from '../shared/protocol.ts'
 import { send, subscribe } from './host-client'
 import { svg } from './svg'
 
+function offerKey(o: StoreOffer): string {
+  return JSON.stringify([o.id, o.state, o.name, o.error, o.managed, o.warnings, o.icon ? o.icon.length : 0])
+}
+
 export function showStoreOffers(main: () => HTMLElement | null): void {
   let node: HTMLElement | undefined
   let shown = ''
   let latest: StoreOffer | undefined
+  let retrying = false
+  let onKey: ((e: KeyboardEvent) => void) | undefined
+
+  const clearKey = (): void => {
+    if (!onKey) return
+    window.removeEventListener('keydown', onKey, true)
+    onKey = undefined
+  }
+
   const render = (): void => {
     const host = main()
     const offer = latest
-    const key = offer ? JSON.stringify(offer) : ''
+    const key = offer ? offerKey(offer) : ''
     if (!offer || !host) {
+      clearKey()
       node?.remove()
       node = undefined
       shown = ''
-      if (offer && !host) requestAnimationFrame(render)
+      if (offer && !host && !retrying) {
+        retrying = true
+        requestAnimationFrame(() => {
+          retrying = false
+          render()
+        })
+      }
       return
     }
     if (node?.isConnected && key === shown) return
+    clearKey()
     node?.remove()
     shown = key
     node = view(offer)
+    if (offer.state === 'confirm' || offer.state === 'error') {
+      const id = offer.id
+      onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          send({ type: 'storeCancel', id })
+        }
+      }
+      window.addEventListener('keydown', onKey, true)
+    }
     host.append(node)
   }
   subscribe((s) => {
@@ -40,8 +72,12 @@ function view(o: StoreOffer): HTMLElement {
   if (o.state === 'confirm') return confirmCard(o)
   if (o.state === 'error') {
     const card = el('div', 'grove-store-card')
+    card.setAttribute('role', 'dialog')
+    const title = el('div', 'grove-store-title', 'Couldn’t add this extension')
+    title.id = `grove-store-title-${o.id}`
+    card.setAttribute('aria-labelledby', title.id)
     card.append(
-      el('div', 'grove-store-title', 'Couldn’t add this extension'),
+      title,
       el('div', 'grove-store-error', o.error ?? ''),
       buttons([
         ['Close', 'quiet', () => send({ type: 'storeCancel', id: o.id })],
@@ -52,6 +88,7 @@ function view(o: StoreOffer): HTMLElement {
   }
   const pill = el('div', 'grove-store-pill')
   const main = el('button', 'grove-store-main')
+  main.type = 'button'
   if (o.state === 'removed') {
     main.append(svg(checkSvg), el('span', '', 'Removed'))
     main.disabled = true
@@ -64,7 +101,11 @@ function view(o: StoreOffer): HTMLElement {
     pill.append(main)
     if (o.managed) {
       const remove = el('button', 'grove-store-remove', 'Remove')
-      remove.addEventListener('click', () => send({ type: 'storeRemove', id: o.id }))
+      remove.type = 'button'
+      remove.addEventListener('click', () => {
+        remove.disabled = true
+        send({ type: 'storeRemove', id: o.id })
+      })
       pill.append(remove)
     }
     return pill
@@ -73,7 +114,10 @@ function view(o: StoreOffer): HTMLElement {
   main.append(svg(puzzleSvg), el('span', '', o.state === 'checking' ? 'Getting it…' : busy ? 'Adding…' : 'Add to Grove'))
   main.disabled = busy
   main.classList.toggle('busy', busy)
-  main.addEventListener('click', () => send({ type: 'storeInspect', id: o.id }))
+  main.addEventListener('click', () => {
+    main.disabled = true
+    send({ type: 'storeInspect', id: o.id })
+  })
   pill.append(main)
   return pill
 }
@@ -93,6 +137,8 @@ function confirmCard(o: StoreOffer): HTMLElement {
     head.append(i)
   }
   const title = el('div', 'grove-store-title', `Add “${o.name ?? o.id}”?`)
+  title.id = `grove-store-title-${o.id}`
+  card.setAttribute('aria-labelledby', title.id)
   head.append(title)
   card.append(head)
   const warnings = o.warnings ?? []
@@ -115,9 +161,15 @@ function confirmCard(o: StoreOffer): HTMLElement {
 
 function buttons(list: [label: string, kind: string, click: () => void][]): HTMLElement {
   const row = el('div', 'grove-store-buttons')
+  const btns: HTMLButtonElement[] = []
   for (const [label, kind, click] of list) {
     const b = el('button', kind, label)
-    b.addEventListener('click', click)
+    b.type = 'button'
+    b.addEventListener('click', () => {
+      for (const x of btns) x.disabled = true
+      click()
+    })
+    btns.push(b)
     row.append(b)
   }
   return row

@@ -16,7 +16,7 @@ The workflow (`.github/workflows/release.yml`) builds:
 - the macOS DMGs.
 
 Before publishing, it starts the Linux x64 bundle under Xvfb and waits for
-its UI to come up (`scripts/smoke.mjs`). It then writes `SHA256SUMS`, signs it
+its UI to come up (`scripts/smoke.ts`). It then writes `SHA256SUMS`, signs it
 (`SHA256SUMS.sig`) and publishes the release. If any job fails, nothing is
 published: fix it and `gh run rerun <id> --failed`.
 
@@ -47,7 +47,7 @@ also sign releases until users have that one.
 - **A release that changes the Chromium or Node pins**
   (`packaging/pins.json`) is a full update. So is one that changes a
   platform's start script or Chromium patch (the `packaging` fingerprints in
-  `grove-<version>.json`, from `scripts/bundle.mjs`). For a full update, the
+  `grove-<version>.json`, from `scripts/bundle.ts`). For a full update, the
   whole bundle is staged as `<bundle>.new` and the start script swaps it in
   at the next start. A copy whose bundle's start script is older than the
   release it runs is offered that release's bundle too.

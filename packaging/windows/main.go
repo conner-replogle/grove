@@ -1,5 +1,5 @@
 // Grove.exe: starts an installed Grove on Windows (a bundle from
-// scripts/bundle.mjs), as packaging/linux/grove does on Linux:
+// scripts/bundle.ts), as packaging/linux/grove does on Linux:
 //
 //	<bundle>\Grove.exe   this
 //	<bundle>\chromium\   the pinned Chromium
@@ -12,7 +12,7 @@
 // window, logging to %LOCALAPPDATA%\Grove\grove.log.
 //
 // Built for the Windows GUI subsystem (no console of its own) by
-// scripts/bundle.mjs.
+// scripts/bundle.ts.
 package main
 
 import (
@@ -79,12 +79,12 @@ func main() {
 	bundleApp := filepath.Join(bundle, "app")
 	skipFile := filepath.Join(data, "skip-version")
 	useBundleFile := filepath.Join(data, "use-bundle-app")
-	asked := exists(useBundleFile) || !exists(filepath.Join(app, "launcher", "grove.mjs"))
+	asked := exists(useBundleFile) || !exists(filepath.Join(app, "launcher", "grove.ts"))
 	if asked {
 		os.Remove(skipFile)
 	}
 	if asked || (version(bundleApp) != readTrimmed(skipFile) && newer(version(bundleApp), version(app))) {
-		if err := installApp(bundleApp, app); err != nil && !exists(filepath.Join(app, "launcher", "grove.mjs")) {
+		if err := installApp(bundleApp, app); err != nil && !exists(filepath.Join(app, "launcher", "grove.ts")) {
 			fail(err)
 		} else if err == nil {
 			os.Remove(useBundleFile)
@@ -104,7 +104,7 @@ func main() {
 	// window's UI is up) gets two starts. After that the app before it goes
 	// back, and its version is skipped (host/updates.ts doesn't offer it
 	// again). A start while Grove runs only hands it a link: not counted.
-	if !exists(filepath.Join(app, ".healthy")) && exists(filepath.Join(app+".old", "launcher", "grove.mjs")) && !running(data) {
+	if !exists(filepath.Join(app, ".healthy")) && exists(filepath.Join(app+".old", "launcher", "grove.ts")) && !running(data) {
 		startsFile := filepath.Join(app, ".starts")
 		starts, _ := strconv.Atoi(readTrimmed(startsFile))
 		if starts >= 2 {
@@ -132,7 +132,7 @@ func main() {
 	env = append(env, "GROVE_BUNDLE="+bundle, "GROVE_RELAUNCH="+self, "GROVE_NO_SWAP=")
 
 	node := filepath.Join(bundle, "node", "node.exe")
-	cmd := exec.Command(node, append([]string{filepath.Join(app, "launcher", "grove.mjs")}, args...)...)
+	cmd := exec.Command(node, append([]string{filepath.Join(app, "launcher", "grove.ts")}, args...)...)
 	cmd.Dir = data
 	cmd.Env = env
 	cmd.Stdout = logFile
@@ -215,7 +215,11 @@ func version(app string) string {
 // "1.2.10" > "1.2.9"; anything after "-" or "+" is ignored.
 func newer(a, b string) bool {
 	parts := func(v string) []int {
-		v = strings.FieldsFunc(v, func(r rune) bool { return r == '-' || r == '+' })[0]
+		fields := strings.FieldsFunc(v, func(r rune) bool { return r == '-' || r == '+' })
+		if len(fields) == 0 {
+			return []int{0, 0, 0}
+		}
+		v = fields[0]
 		var n []int
 		for _, p := range strings.Split(v, ".") {
 			i, _ := strconv.Atoi(p)

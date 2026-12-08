@@ -13,6 +13,8 @@ const TRACKER_MODULE = '//resources/js/tracked_element/tracked_element_manager.j
 
 // About each bubble's width, so its left edge lands near the button's.
 const MENU_REACH = 400
+// About the width of Chrome's own app menu / page info bubble.
+export const CHROME_MENU_REACH = 340
 // Extension popups can be up to 800px wide; 1Password's two-pane popup is
 // 600px, plus the bubble's border.
 export const POPUP_REACH = 620
@@ -33,6 +35,9 @@ export async function anchorAt(
   reach = 0,
   replaces?: Element
 ): Promise<void> {
+  // Capture the button's rect synchronously before awaiting, in case the
+  // caller closes or hides the panel immediately after calling anchorAt.
+  const r = button.getBoundingClientRect()
   const t = await tracker()
   if (replaces) t.stopTracking(replaces)
   const key = `${nativeId} ${secondaryId ?? ''}`
@@ -43,7 +48,6 @@ export async function anchorAt(
     anchors.set(key, anchor)
   }
   if (!anchor.isConnected) document.body.append(anchor)
-  const r = button.getBoundingClientRect()
   const width = Math.max(r.width, Math.min(reach, innerWidth - r.left - 8))
   anchor.style.left = `${r.left}px`
   anchor.style.top = `${r.top}px`
@@ -77,7 +81,14 @@ export async function anchorExtensionsBar(bar: Element): Promise<void> {
     }
   }
   root.addEventListener('pointerdown', onPress, true)
-  root.addEventListener('keydown', onPress, true)
+  root.addEventListener(
+    'keydown',
+    (e) => {
+      const k = (e as KeyboardEvent).key
+      if (k === 'Enter' || k === ' ') onPress(e)
+    },
+    true
+  )
   const menuButton = root.querySelector<HTMLElement>('#extensionsMenuButton')
   if (menuButton) place(menuButton, 'kExtensionsMenuButtonElementId', 'ext:', MENU_REACH)
 }

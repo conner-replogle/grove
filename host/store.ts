@@ -2,7 +2,7 @@
 // to a temp file and renamed over the old one so a crash never leaves half
 // a file.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { rename, writeFile } from 'node:fs/promises'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { COLORS, isWorkspaceColor, type Color, type Entry, type Model, type Workspace } from '../shared/types.ts'
 import { emptyModel, normalize } from './model.ts'
@@ -13,6 +13,9 @@ const SAVE_DELAY_MS = 500
 export class Store {
   private timer: NodeJS.Timeout | undefined
   private pending: Model | undefined
+  private inflight: Model | undefined
+  private gen = 0
+  private seq = 0
   private writing: Promise<void> = Promise.resolve()
 
   readonly path: string
@@ -22,14 +25,20 @@ export class Store {
   }
 
   load(): Model {
+    let text: string
+    try {
+      text = readFileSync(this.path, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyModel()
+      console.error(`grove: can't read ${this.path}:`, err)
+      throw err
+    }
     let raw: unknown
     try {
-      raw = JSON.parse(readFileSync(this.path, 'utf8'))
+      raw = JSON.parse(text)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.error(`grove: can't read ${this.path}, starting fresh:`, err)
-        this.backUpBroken()
-      }
+      console.error(`grove: can't parse ${this.path}, starting fresh:`, err)
+      this.backUpBroken()
       return emptyModel()
     }
     const model = parseModel(raw)
@@ -43,6 +52,7 @@ export class Store {
 
   save(model: Model): void {
     this.pending = model
+    this.gen++
     clearTimeout(this.timer)
     this.timer = setTimeout(() => this.flushAsync(), SAVE_DELAY_MS)
   }
@@ -50,26 +60,42 @@ export class Store {
   // Synchronous: for quitting, when there is no later.
   flush(): void {
     clearTimeout(this.timer)
-    if (!this.pending) return
-    const tmp = `${this.path}.tmp`
+    this.timer = undefined
+    const model = this.pending ?? this.inflight
+    if (!model) return
+    this.gen++
+    const tmp = `${this.path}.${process.pid}.${++this.seq}.tmp`
     mkdirSync(dirname(this.path), { recursive: true })
-    writeFileSync(tmp, serialize(this.pending))
+    writeFileSync(tmp, serialize(model))
     renameSync(tmp, this.path)
     this.pending = undefined
+    this.inflight = undefined
   }
 
   private flushAsync(): void {
+    this.timer = undefined
     const model = this.pending
     if (!model) return
     this.pending = undefined
-    const tmp = `${this.path}.tmp`
+    this.inflight = model
+    const myGen = this.gen
+    const tmp = `${this.path}.${process.pid}.${++this.seq}.tmp`
     this.writing = this.writing
       .then(async () => {
-        mkdirSync(dirname(this.path), { recursive: true })
+        if (this.gen !== myGen) return
+        await mkdir(dirname(this.path), { recursive: true })
         await writeFile(tmp, serialize(model))
+        if (this.gen !== myGen) {
+          await unlink(tmp).catch(() => {})
+          return
+        }
         await rename(tmp, this.path)
+        if (this.inflight === model) this.inflight = undefined
       })
-      .catch((err) => console.error('grove: saving workspaces failed:', err))
+      .catch((err) => {
+        unlink(tmp).catch(() => {})
+        console.error('grove: saving workspaces failed:', err)
+      })
   }
 
   private backUpBroken(): void {
@@ -140,17 +166,26 @@ function parseEntry(raw: unknown): Entry | undefined {
           ...(isString(h.pageState) ? { pageState: h.pageState } : {})
         }))
     : []
-  const index = typeof raw.historyIndex === 'number' ? raw.historyIndex : history.length - 1
+  const index = typeof raw.historyIndex === 'number' && Number.isFinite(raw.historyIndex) ? raw.historyIndex : history.length - 1
+  const pin =
+    isObject(raw.pin) && isString(raw.pin.url)
+      ? {
+          url: raw.pin.url,
+          title: isString(raw.pin.title) ? raw.pin.title : '',
+          ...(isString(raw.pin.favicon) ? { favicon: raw.pin.favicon } : {})
+        }
+      : undefined
   return {
     id: raw.id,
     url: raw.url,
     title: isString(raw.title) ? raw.title : '',
     favicon: isString(raw.favicon) ? raw.favicon : undefined,
     pinned: raw.pinned === true,
+    ...(pin ? { pin } : {}),
     groupId: isString(raw.groupId) ? raw.groupId : undefined,
     history,
     historyIndex: Math.min(Math.max(index, -1), history.length - 1),
-    lastActive: typeof raw.lastActive === 'number' ? raw.lastActive : 0
+    lastActive: typeof raw.lastActive === 'number' && Number.isFinite(raw.lastActive) ? raw.lastActive : 0
   }
 }
 

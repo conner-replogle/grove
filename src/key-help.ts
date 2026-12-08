@@ -4,7 +4,7 @@
 import closeSvg from 'lucide-static/icons/x.svg'
 import { CHROME_KEYS, GROVE_KEYS, WINDOW_KEYS, keyLabel, type KeyGroup } from '../shared/keys.ts'
 import { onKeyList, send } from './host-client'
-import { returnToPage, takeKeyboard } from './keyboard'
+import { deepActiveElement, returnToPage, takeKeyboard } from './keyboard'
 import { svg } from './svg'
 
 const mac = navigator.platform.startsWith('Mac')
@@ -16,14 +16,15 @@ const SIDEBAR_KEYS: [string, string][] = [
   ['Enter', 'Open the tab and go back to the page (New Tab: search; the workspace name: edit it)'],
   ['Space', 'Open the tab; open or close a folder'],
   ['← →', 'Close or open a folder; ← from a tab in one goes to it'],
-  ['Delete', 'Close the tab (a pin or an Essential unloads)'],
-  ['F2', 'Rename the folder'],
+  ['Delete / Backspace', 'Close the tab (a pin or an Essential unloads)'],
+  ['F2', 'Rename the folder or edit the workspace'],
   ['Shift+F10', "The tab's or folder's menu (also the Menu key, or M)"],
   ['1 … 9', "Go to that tab's row (12: 1 then 2)"],
   ['Esc', 'Back to the page']
 ]
 
 let panel: HTMLElement | undefined
+let onWindowKey: ((e: KeyboardEvent) => void) | undefined
 let live = new Map<string, string>()
 
 onKeyList((keys) => {
@@ -40,44 +41,87 @@ export function showKeyHelp(): void {
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) closeKeyHelp()
   })
+  const card = el('div', 'grove-keys')
+  card.setAttribute('role', 'dialog')
+  card.setAttribute('aria-modal', 'true')
+  card.setAttribute('aria-labelledby', 'grove-keys-title')
+  card.tabIndex = 0
   backdrop.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' || (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'BUTTON')) {
       e.preventDefault()
+      e.stopPropagation()
       closeKeyHelp()
+    } else if (e.key === 'Tab') {
+      const focusable = [card, ...card.querySelectorAll<HTMLElement>('button:not(:disabled)')]
+      if (focusable.length > 1) {
+        const at = focusable.indexOf(deepActiveElement() as HTMLElement)
+        const next = e.shiftKey
+          ? at <= 0 ? focusable.length - 1 : at - 1
+          : at < 0 || at >= focusable.length - 1 ? 0 : at + 1
+        e.preventDefault()
+        focusable[next].focus()
+      }
     }
   })
-  const card = el('div', 'grove-keys')
-  card.tabIndex = 0
+  onWindowKey = (e: KeyboardEvent) => {
+    if (panel === backdrop && e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      closeKeyHelp()
+    }
+  }
+  window.addEventListener('keydown', onWindowKey, true)
   backdrop.append(card)
   panel = backdrop
   fill(backdrop)
   root.append(backdrop)
-  takeKeyboard(() => card.focus())
+  takeKeyboard(() => {
+    if (panel === backdrop) card.focus()
+  })
 }
 
-export function closeKeyHelp(): void {
+export function closeKeyHelp(back = true): void {
   if (!panel) return
+  if (onWindowKey) {
+    window.removeEventListener('keydown', onWindowKey, true)
+    onWindowKey = undefined
+  }
   panel.remove()
   panel = undefined
-  returnToPage()
+  if (back) returnToPage()
 }
 
 // A command's key now: Chrome's, once the host has said, else the default.
 function keyOf(command: string): string {
   const k = [...GROVE_KEYS, ...WINDOW_KEYS].find((x) => x.command === command)
   const current = live.get(command)
-  if (current !== undefined) return keyLabel(current, false)
+  if (current !== undefined) return current ? keyLabel(current, false) : ''
   return k ? keyLabel(mac && k.mac ? k.mac : k.key, mac) : ''
 }
 
 function fill(backdrop: HTMLElement): void {
   const card = backdrop.querySelector<HTMLElement>('.grove-keys')!
+  const active = deepActiveElement()
+  const focusCls =
+    active && card.contains(active)
+      ? active === card
+        ? 'card'
+        : active.classList.contains('grove-keys-close')
+          ? 'close'
+          : active.classList.contains('grove-keys-link')
+            ? 'link'
+            : undefined
+      : undefined
   const head = el('div', 'grove-keys-head')
+  const heading = el('h2', '', 'Keyboard shortcuts')
+  heading.id = 'grove-keys-title'
   const close = el('button', 'grove-keys-close')
+  close.type = 'button'
   close.title = 'Close (Esc)'
+  close.setAttribute('aria-label', 'Close')
   close.append(svg(closeSvg))
-  close.addEventListener('click', closeKeyHelp)
-  head.append(el('h2', '', 'Keyboard shortcuts'), close)
+  close.addEventListener('click', () => closeKeyHelp())
+  head.append(heading, close)
 
   const rows = new Map<KeyGroup, [string, string][]>(GROUPS.map((g) => [g, []]))
   const range = (first: string, last: string): string => {
@@ -118,19 +162,26 @@ function fill(backdrop: HTMLElement): void {
     return box
   }
   for (const g of GROUPS) columns.append(section(g, rows.get(g)!))
-  columns.append(section('In the sidebar (after Alt+S)', SIDEBAR_KEYS.map(([k, d]) => [mac ? keyLabel(k, true) : k, d])))
+  const sidebarKey = keyOf('focus-sidebar') || (mac ? keyLabel('Alt+S', true) : 'Alt+S')
+  columns.append(section(`In the sidebar (after ${sidebarKey})`, SIDEBAR_KEYS.map(([k, d]) => [mac ? keyLabel(k, true) : k, d])))
 
   const foot = el('div', 'grove-keys-foot')
   const change = el('button', 'grove-keys-link', 'Change Grove’s keys…')
+  change.type = 'button'
   change.addEventListener('click', () => {
     closeKeyHelp()
     send({ type: 'open', url: 'chrome://extensions/shortcuts', newTab: true })
   })
+  const lastTabKey = keyOf('tab-last') || keyLabel('Ctrl+9', mac)
+  const searchKey = keyOf('tab-search') || keyLabel('Ctrl+Shift+A', mac)
   foot.append(
-    el('span', '', 'Tab numbers count the Essentials, then the pins, then the other tabs. Ctrl+9 is always the last tab; Ctrl+Shift+A then a number reaches any other.'),
+    el('span', '', `Tab numbers count the Essentials, then the pins, then the other tabs. ${lastTabKey} is always the last tab; ${searchKey} then a number reaches any other.`),
     change
   )
   card.replaceChildren(head, columns, foot)
+  if (focusCls === 'card') card.focus()
+  else if (focusCls === 'close') close.focus()
+  else if (focusCls === 'link') change.focus()
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {

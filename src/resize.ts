@@ -3,7 +3,7 @@
 // all run on chrome://webui-browser, so they share its localStorage) and
 // kept across restarts.
 const KEY = 'grove.sidebarWidth'
-const MIN = 150
+const MIN = navigator.platform.startsWith('Mac') ? 220 : 150
 const MAX = 480
 
 function saved(): number | undefined {
@@ -39,25 +39,41 @@ export function sidebarResizer(app: HTMLElement): HTMLElement {
   handle.title = 'Drag to resize the sidebar'
   let start: { x: number; width: number } | undefined
   let width: number | undefined
+  let frame = 0
 
   handle.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return
     e.preventDefault()
+    width = undefined
     const sidebar = app.shadowRoot?.querySelector('#topContainer')
     start = { x: e.clientX, width: sidebar?.getBoundingClientRect().width ?? MIN }
-    handle.setPointerCapture(e.pointerId)
+    try {
+      handle.setPointerCapture(e.pointerId)
+    } catch {}
     app.classList.add('grove-resizing')
   })
   handle.addEventListener('pointermove', (e) => {
     if (!start) return
     width = Math.round(Math.max(MIN, Math.min(MAX, start.width + e.clientX - start.x)))
-    apply(app, width)
+    if (!frame) {
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        if (width !== undefined) apply(app, width)
+      })
+    }
   })
   const stop = (): void => {
     if (!start) return
     start = undefined
+    if (frame) {
+      cancelAnimationFrame(frame)
+      frame = 0
+    }
     app.classList.remove('grove-resizing')
-    if (width !== undefined) save(width)
+    if (width !== undefined) {
+      apply(app, width)
+      save(width)
+    }
   }
   handle.addEventListener('pointerup', stop)
   handle.addEventListener('pointercancel', stop)

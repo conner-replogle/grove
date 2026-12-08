@@ -13,7 +13,7 @@ import { COLORS, isWorkspaceColor, type Color, type Entry, type Group, type Mode
 import { normalize } from '../model.ts'
 import { parseSplits } from '../split.ts'
 import type { Stamp } from './hlc.ts'
-import { isStamp, stampTime } from './hlc.ts'
+import { isStamp, stampAfter, stampTime } from './hlc.ts'
 import { assignKeys } from './order.ts'
 
 export type Kind = 'meta' | 'workspace' | 'entry' | 'group'
@@ -62,17 +62,18 @@ export const TOMBSTONE_DAYS = 30
 export const MAX_TITLE = 1000
 export const MAX_URL = 8192
 // What a removed record keeps: only these fields (the rest is emptied).
-const KEEP_WHEN_DEAD = new Set(['alive', 'parent', 'order'])
+// Keeping `pinned` ensures `inScope` still recognizes deleted pinned items on pinned-only devices.
+const KEEP_WHEN_DEAD = new Set(['alive', 'parent', 'order', 'pinned'])
 
-// Favicons in data URLs can be big; sync only small ones.
+// Favicons in data URLs (or huge URLs) can be big; sync only small ones.
 const syncedFavicon = (f: string | undefined): string | null =>
-  f && !(f.startsWith('data:') && f.length > 2048) ? f : null
+  f && f.length <= 2048 ? f : null
 
 // A pin's own page, as JSON (its favicon only if it's one that syncs).
 const syncedPin = (pin: PinnedPage | undefined): string | null => {
-  if (!pin) return null
+  if (!pin || pin.url.length > MAX_URL) return null
   const favicon = syncedFavicon(pin.favicon)
-  return JSON.stringify({ url: pin.url, title: pin.title, ...(favicon ? { favicon } : {}) })
+  return JSON.stringify({ url: pin.url, title: pin.title.slice(0, MAX_TITLE), ...(favicon ? { favicon } : {}) })
 }
 const parsePin = (s: string | undefined, local: PinnedPage | undefined): PinnedPage | undefined => {
   const p = parseJson(s) as Partial<PinnedPage> | undefined
@@ -100,7 +101,7 @@ export function merge(into: Records, incoming: Records): boolean {
   for (const [id, rec] of incoming) {
     const mine = into.get(id)
     if (!mine) {
-      into.set(id, { kind: rec.kind, f: { ...rec.f } })
+      into.set(id, { kind: rec.kind, f: Object.assign(Object.create(null), rec.f) })
       changed = true
       continue
     }
@@ -150,7 +151,11 @@ interface Wanted {
 // What the model says the records should hold, and the lists whose order
 // the records keep. Out of scope: unpinned tabs and folders, unless their
 // record still says pinned (it just got unpinned here: that goes out, once).
-function project(model: Model, records: Records, scope: Scope): { wanted: Map<string, Wanted>; lists: string[][] } {
+function project(
+  model: Model,
+  records: Records,
+  scope: Scope
+): { wanted: Map<string, Wanted>; lists: string[][]; oversizeIds: Set<string> } {
   const wanted = new Map<string, Wanted>()
   const syncs = (id: string, pinned: boolean | undefined): boolean => {
     if (scope.unpinnedTabs || pinned) return true
@@ -171,8 +176,12 @@ function project(model: Model, records: Records, scope: Scope): { wanted: Map<st
       // changed with every tab switch, filling the log.)
     }
   })
-  // A tab with an address too long to sync stays on this device.
+  // A tab with an address too long to sync stays on this device; if it was
+  // previously synced, keep its synced record alive rather than tombstoning it.
   const fits = (e: Entry): boolean => e.url.length <= MAX_URL
+  const oversizeIds = new Set<string>()
+  for (const e of model.essentials) if (!fits(e)) oversizeIds.add(e.id)
+  for (const ws of model.workspaces) for (const e of ws.entries) if (!fits(e)) oversizeIds.add(e.id)
   wanted.set(META, { kind: 'meta', values: { lastWorkspace: model.lastActiveWorkspaceId } })
   const lists: string[][] = [model.workspaces.map((w) => w.id), model.essentials.filter(fits).map((e) => e.id)]
   for (const e of model.essentials) if (fits(e)) wanted.set(e.id, entry(e, ESSENTIALS))
@@ -196,7 +205,7 @@ function project(model: Model, records: Records, scope: Scope): { wanted: Map<st
     for (const e of entries) wanted.set(e.id, entry(e, ws.id))
     lists.push(entries.map((e) => e.id))
   }
-  return { wanted, lists }
+  return { wanted, lists, oversizeIds }
 }
 
 // Records the model in `records`, stamping what changed. Returns the ids
@@ -205,10 +214,13 @@ export function commit(records: Records, model: Model, stamp: () => Stamp, scope
   const changed = new Set<string>()
   let at: Stamp | undefined
   const set = (id: string, rec: SyncRecord, field: string, value: Value): void => {
-    rec.f[field] = [value, (at ??= stamp())]
+    const base = (at ??= stamp())
+    const prev = rec.f[field]?.[1]
+    const nextStamp = prev && base <= prev ? stampAfter(prev, base.split('-').pop() ?? '0') : base
+    rec.f[field] = [value, nextStamp]
     changed.add(id)
   }
-  const { wanted, lists } = project(model, records, scope)
+  const { wanted, lists, oversizeIds } = project(model, records, scope)
   for (const [id, w] of wanted) {
     let rec = records.get(id)
     if (rec && rec.kind !== w.kind) continue
@@ -228,7 +240,7 @@ export function commit(records: Records, model: Model, stamp: () => Stamp, scope
     })
   }
   for (const [id, rec] of records) {
-    if (!isAlive(rec) || wanted.has(id) || !inScope(rec, scope)) continue
+    if (!isAlive(rec) || wanted.has(id) || oversizeIds.has(id) || !inScope(rec, scope)) continue
     set(id, rec, 'alive', false)
     // Emptied in the same change: what was closed doesn't stay readable in
     // every device's state and snapshot. (Bringing it back sets them all.)
@@ -239,10 +251,11 @@ export function commit(records: Records, model: Model, stamp: () => Stamp, scope
 
 // Drops records removed more than TOMBSTONE_DAYS ago (by the stamp of their
 // removal). Local only: nothing to send. Returns how many went.
-export function gcTombstones(records: Records, now = Date.now()): number {
+export function gcTombstones(records: Records, now = Date.now(), skip?: ReadonlySet<string>): number {
   const before = now - TOMBSTONE_DAYS * 86_400_000
   let dropped = 0
   for (const [id, rec] of records) {
+    if (skip?.has(id)) continue
     const alive = rec.f.alive
     if (id === META || !alive || alive[0] !== false || stampTime(alive[1]) > before) continue
     records.delete(id)
@@ -285,7 +298,7 @@ export function materialize(model: Model, records: Records, scope: Scope = ALL):
   }
   const claimed = new Set<string>()
   for (const list of entriesOf.values()) for (const [id] of list) claimed.add(id)
-  const unsynced = (e: Entry): boolean => !known(e.id) && !claimed.has(e.id)
+  const unsynced = (e: Entry): boolean => (!known(e.id) || e.url.length > MAX_URL) && !claimed.has(e.id)
   // A pin or pinned folder another device unpinned leaves this device's
   // scope as an ordinary tab or folder.
   const unpinnedElsewhere = (id: string): boolean => records.has(id) && !inScope(records.get(id), scope)
@@ -297,9 +310,10 @@ export function materialize(model: Model, records: Records, scope: Scope = ALL):
     const group = parent === ESSENTIALS ? undefined : str(r, 'group')
     // This device's own, if it has one (older versions synced it).
     const lastActive = local?.lastActive ?? r.f.lastActive?.[0]
+    const url = local && local.url.length > MAX_URL ? local.url : (str(r, 'url') ?? '')
     const e: Entry = {
       id,
-      url: str(r, 'url') ?? '',
+      url,
       title: str(r, 'title') ?? '',
       pinned: parent !== ESSENTIALS && r.f.pinned?.[0] === true,
       history: local?.history ?? [],
@@ -401,10 +415,11 @@ export function adopt(
     const name = r.kind === 'workspace' ? str(r, 'name')?.trim().toLowerCase() : undefined
     if (name && !byName.has(name)) byName.set(name, id)
   }
+  const localIds = new Set(model.workspaces.map((w) => w.id))
   const taken = new Set<string>()
   for (const w of model.workspaces) {
     const to = byName.get(w.name.trim().toLowerCase())
-    if (to && !taken.has(to) && !records.has(w.id)) {
+    if (to && !taken.has(to) && !records.has(w.id) && !localIds.has(to)) {
       remap.set(w.id, to)
       taken.add(to)
     }

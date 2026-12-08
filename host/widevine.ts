@@ -12,7 +12,7 @@
 // Linux and Windows: on macOS Chromium looks for it inside its own app
 // bundle.
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { compareVersions } from './updates.ts'
 import { readCrx, unzip } from './webstore.ts'
@@ -62,6 +62,7 @@ export class Widevine {
   private readonly o: WidevineOptions
   private readonly fetch: typeof fetch
   private readonly log: (...a: unknown[]) => void
+  private startupTimer?: ReturnType<typeof setTimeout>
   private timer?: ReturnType<typeof setInterval>
 
   constructor(o: WidevineOptions) {
@@ -72,12 +73,16 @@ export class Widevine {
 
   // Looks a minute after launch, then once a day.
   start(): void {
-    setTimeout(() => void this.update(), 60_000)
+    this.stop()
+    this.startupTimer = setTimeout(() => void this.update(), 60_000)
     this.timer = setInterval(() => void this.update(), DAY)
   }
 
   stop(): void {
+    clearTimeout(this.startupTimer)
+    this.startupTimer = undefined
     clearInterval(this.timer)
+    this.timer = undefined
   }
 
   async update(): Promise<void> {
@@ -85,10 +90,13 @@ export class Widevine {
     try {
       const offer = await this.check(have ?? '0.0.0.0')
       if (!offer || (have && compareVersions(offer.version, have) <= 0)) return
+      if (!/^\d+(?:\.\d+){1,3}$/.test(offer.version)) throw new Error(`bad Widevine version ${offer.version}`)
       const res = await this.fetch(offer.url, { signal: AbortSignal.timeout(120_000) })
       if (!res.ok) throw new Error(`download: HTTP ${res.status}`)
       const raw = Buffer.from(await res.arrayBuffer())
-      if (createHash('sha256').update(raw).digest('hex') !== offer.sha256) throw new Error("the download doesn't match its hash")
+      if (createHash('sha256').update(raw).digest('hex') !== offer.sha256.toLowerCase()) {
+        throw new Error("the download doesn't match its hash")
+      }
       const crx = readCrx(raw)
       if (crx.id !== WIDEVINE_ID) throw new Error(`the download is ${crx.id}, not Widevine`)
       const dir = join(baseDir(this.o.profile), offer.version)
@@ -96,11 +104,15 @@ export class Widevine {
       mkdirSync(dir, { recursive: true })
       for (const file of unzip(crx.zip, dir)) if (file.endsWith('.so')) chmodSync(join(dir, file), 0o755)
       rmSync(join(dir, '_metadata'), { recursive: true, force: true })
-      writeFileSync(hintPath(this.o.profile), JSON.stringify({ Path: dir }))
+      const hint = hintPath(this.o.profile)
+      writeFileSync(`${hint}.tmp`, JSON.stringify({ Path: dir }))
+      renameSync(`${hint}.tmp`, hint)
       // Older versions go.
       for (const name of readdirSync(baseDir(this.o.profile))) {
-        if (/^\d+\.\d+\.\d+\.\d+$/.test(name) && name !== offer.version) {
-          rmSync(join(baseDir(this.o.profile), name), { recursive: true, force: true })
+        if (/^\d+(?:\.\d+){1,3}$/.test(name) && name !== offer.version) {
+          try {
+            rmSync(join(baseDir(this.o.profile), name), { recursive: true, force: true })
+          } catch {}
         }
       }
       this.log(`Widevine ${offer.version} installed; used from the next start`)

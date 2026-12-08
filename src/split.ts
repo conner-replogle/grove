@@ -56,10 +56,13 @@ let layout: SplitNode | undefined
 // Webium's tab ids in Chrome's order.
 let order: string[] = []
 let orderKey = ''
+let orderReq = 0
 let overlay: HTMLElement | undefined
-let shield: HTMLElement | undefined
+let dragShield: HTMLElement | undefined
+let dropShield: HTMLElement | undefined
 // A resize or rearrange under way: host updates wait for its end.
 let dragging = false
+let activeFinish: ((done: boolean) => void) | undefined
 let pendingState = false
 // Panes whose page is showing (see revive), until they're active again.
 const revived = new WeakSet<Webview>()
@@ -83,8 +86,16 @@ export function showSplitView(): void {
       requestAnimationFrame(watch)
       return
     }
-    new MutationObserver(() => {
-      if (!dragging) void refresh()
+    new MutationObserver((records) => {
+      if (dragging) return
+      const isOwn = (n: Node): boolean =>
+        n === overlay || n === dragShield || n === dropShield
+      const relevant = records.some(
+        (rec) =>
+          [...rec.addedNodes].some((n) => !isOwn(n)) ||
+          [...rec.removedNodes].some((n) => !isOwn(n))
+      )
+      if (relevant) void refresh()
     }).observe(r.shadowRoot, { childList: true })
     r.shadowRoot.addEventListener('focusin', onFocusIn)
     void refresh()
@@ -104,11 +115,20 @@ function onFocusIn(e: Event): void {
 // Re-reads Chrome's tab order when the host's tab places changed, then draws.
 async function refresh(): Promise<void> {
   const split = state?.split
-  const key = split ? JSON.stringify(split.tabIndex) + [...(region()?.webviews?.keys() ?? [])].join() : ''
-  if (split && key !== orderKey) {
-    orderKey = key
-    order = await chromeOrder().catch(() => order)
-    if (dragging) return
+  if (!split) {
+    orderKey = ''
+    draw()
+    return
+  }
+  const key = JSON.stringify(split.tabIndex) + [...(region()?.webviews?.keys() ?? [])].join()
+  if (key !== orderKey) {
+    const req = ++orderReq
+    const next = await chromeOrder().catch(() => undefined)
+    if (req !== orderReq || dragging) return
+    if (next) {
+      order = next
+      orderKey = key
+    }
   }
   draw()
 }
@@ -140,13 +160,14 @@ function paneEntries(): [string, Webview | undefined][] {
 
 // ---- Drawing ----
 
-function draw(): void {
+function draw(resizing = false): void {
   const r = region()
   const root = r?.shadowRoot
   if (!r || !root) return
   const main = appRoot()?.querySelector<HTMLElement>('#main')
   const split = state?.split
-  const panes = new Map(paneEntries().filter((p): p is [string, Webview] => !!p[1]))
+  const entries = paneEntries()
+  const panes = new Map(entries.filter((p): p is [string, Webview] => !!p[1]))
   const shown = new Set(panes.values())
   for (const view of r.webviews?.values() ?? []) {
     if (shown.has(view)) continue
@@ -167,6 +188,20 @@ function draw(): void {
     view.classList.toggle('grove-pane-active', entryId === state!.activeEntryId)
     view.style.inset = inset(rects.get(entryId)!)
   }
+  if (resizing) {
+    if (overlay) {
+      for (const box of overlay.querySelectorAll<HTMLElement>('.grove-pane-missing')) {
+        const rect = box.dataset.entry ? rects.get(box.dataset.entry) : undefined
+        if (rect) box.style.inset = inset(rect)
+      }
+      for (const handle of overlay.querySelectorAll<HTMLElement>('.grove-pane-header')) {
+        const rect = handle.dataset.entry ? rects.get(handle.dataset.entry) : undefined
+        if (rect) positionHandle(handle, rect)
+      }
+      updateResizerPositions(layout)
+    }
+    return
+  }
   queueRevive()
 
   if (!overlay || overlay.parentNode !== root) {
@@ -175,13 +210,16 @@ function draw(): void {
     root.append(overlay)
   }
   overlay.replaceChildren()
-  for (const [entryId] of paneEntries().filter(([, v]) => !v)) overlay.append(missingPane(entryId, rects.get(entryId)!))
+  for (const [entryId] of entries.filter(([, v]) => !v)) overlay.append(missingPane(entryId, rects.get(entryId)!))
   for (const [entryId, rect] of rects) overlay.append(paneHandle(split, entryId, rect))
   for (const resizer of resizers(split, layout)) overlay.append(resizer)
 }
 
 // Re-attaches panes Chrome has hidden. After a moment: Chrome hides the
 // old tab when it activates the new one, which may land after this draw.
+// Only SurfaceEmbed (<embed>) recreates its attachment when re-inserted; in
+// GuestContents (<iframe class="content">), removing a webview severs its
+// RenderFrameProxyHost permanently, so leave GuestContents panes in place.
 function queueRevive(): void {
   clearTimeout(reviveQueued)
   reviveQueued = setTimeout(() => {
@@ -193,6 +231,7 @@ function queueRevive(): void {
         continue
       }
       if (revived.has(view)) continue
+      if (!view.shadowRoot?.querySelector('embed.content')) continue
       revived.add(view)
       const next = view.nextSibling
       view.remove()
@@ -228,6 +267,7 @@ function inset(r: Rect): string {
 // or still opening): clicking it brings it here.
 function missingPane(entryId: string, r: Rect): HTMLElement {
   const box = el('div', 'grove-pane-missing')
+  box.dataset.entry = entryId
   box.style.inset = inset(r)
   const entry = state?.workspace.entries.find((e) => e.id === entryId)
   box.append(el('div', 'title', entry?.title || entry?.url || ''), el('div', 'note', 'Open in another window'))
@@ -236,6 +276,43 @@ function missingPane(entryId: string, r: Rect): HTMLElement {
 }
 
 // ---- Resizing ----
+
+function positionResizer(bar: HTMLElement, row: boolean, r: Rect, at: number): void {
+  const pct = (f: number): string => `${(f * 100).toFixed(4)}%`
+  if (row) {
+    bar.style.left = `calc(${pct(r.left + at * r.width)} - var(--split-gap) / 2)`
+    bar.style.top = pct(r.top)
+    bar.style.height = pct(r.height)
+  } else {
+    bar.style.top = `calc(${pct(r.top + at * r.height)} - var(--split-gap) / 2)`
+    bar.style.left = pct(r.left)
+    bar.style.width = pct(r.width)
+  }
+}
+
+function updateResizerPositions(root: SplitNode): void {
+  if (!overlay) return
+  const bars = overlay.querySelectorAll<HTMLElement>('.grove-split-resizer')
+  let idx = 0
+  const visit = (node: SplitNode, r: Rect): void => {
+    if (isLeaf(node)) return
+    let at = 0
+    node.children.forEach((child, i) => {
+      const f = child.size / 100
+      const sub =
+        node.direction === 'row'
+          ? { top: r.top, height: r.height, left: r.left + at * r.width, width: f * r.width }
+          : { left: r.left, width: r.width, top: r.top + at * r.height, height: f * r.height }
+      visit(child, sub)
+      at += f
+      if (i < node.children.length - 1) {
+        const bar = bars[idx++]
+        if (bar) positionResizer(bar, node.direction === 'row', r, at)
+      }
+    })
+  }
+  visit(root, { top: 0, left: 0, width: 1, height: 1 })
+}
 
 function resizers(split: Split, root: SplitNode): HTMLElement[] {
   const out: HTMLElement[] = []
@@ -260,37 +337,35 @@ function resizers(split: Split, root: SplitNode): HTMLElement[] {
 function resizer(split: Split, node: SplitBranch, i: number, r: Rect, at: number): HTMLElement {
   const row = node.direction === 'row'
   const bar = el('div', `grove-split-resizer ${row ? 'vertical' : 'horizontal'}`)
-  const pct = (f: number): string => `${(f * 100).toFixed(4)}%`
-  if (row) {
-    bar.style.left = `calc(${pct(r.left + at * r.width)} - var(--split-gap) / 2)`
-    bar.style.top = pct(r.top)
-    bar.style.height = pct(r.height)
-  } else {
-    bar.style.top = `calc(${pct(r.top + at * r.height)} - var(--split-gap) / 2)`
-    bar.style.left = pct(r.left)
-    bar.style.width = pct(r.width)
-  }
+  positionResizer(bar, row, r, at)
   bar.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return
+    if (e.button !== 0 || !layout) return
     e.preventDefault()
-    const box = region()!.getBoundingClientRect()
+    const box = region()?.getBoundingClientRect()
+    if (!box) return
     const span = row ? r.width * box.width : r.height * box.height
+    if (span <= 0) return
     const start = row ? e.clientX : e.clientY
     const [a, b] = [node.children[i].size, node.children[i + 1].size]
-    beginDrag(row ? 'ew-resize' : 'ns-resize', (ev) => {
-      const delta = (((row ? ev.clientX : ev.clientY) - start) / span) * 100
-      const d = Math.max(MIN_SIZE - a, Math.min(b - MIN_SIZE, delta))
-      node.children[i].size = a + d
-      node.children[i + 1].size = b - d
-      draw()
-    }, (done) => {
-      if (done) send({ type: 'setSplitLayout', splitId: split.id, layout: layout! })
-    })
-    // Resize the local copy; the host gets it at the end.
-    layout = structuredClone(layout!)
-    const path = pathTo(state!.split!.layout, node)
-    const live = path && (nodeAt(layout, path) as SplitBranch)
-    if (live) node = live
+    // Find the branch's path in the current layout BEFORE cloning it.
+    const path = pathTo(layout, node)
+    layout = structuredClone(layout)
+    const live = (path ? nodeAt(layout, path) : undefined) as SplitBranch | undefined
+    if (!live) return
+    beginDrag(
+      row ? 'ew-resize' : 'ns-resize',
+      e.pointerId,
+      (ev) => {
+        const delta = (((row ? ev.clientX : ev.clientY) - start) / span) * 100
+        const d = Math.max(MIN_SIZE - a, Math.min(b - MIN_SIZE, delta))
+        live.children[i].size = a + d
+        live.children[i + 1].size = b - d
+        draw(true)
+      },
+      (done) => {
+        if (done && layout) send({ type: 'setSplitLayout', splitId: split.id, layout })
+      }
+    )
   })
   return bar
 }
@@ -310,18 +385,40 @@ const nodeAt = (root: SplitNode, path: number[]): SplitNode =>
 
 // A pointer drag over the whole window: a shield keeps the pages from
 // taking the pointer, and host updates wait until it's over.
-function beginDrag(cursor: string, move: (e: PointerEvent) => void, end: (done: boolean) => void): void {
+function beginDrag(
+  cursor: string,
+  pointerId: number,
+  move: (e: PointerEvent) => void,
+  end: (done: boolean) => void
+): void {
+  activeFinish?.(false)
   dragging = true
   region()?.setAttribute('grove-split-dragging', '')
-  shield = el('div', 'grove-split-shield')
+  const shield = el('div', 'grove-split-shield')
   shield.style.cursor = cursor
+  dragShield = shield
   region()?.shadowRoot?.append(shield)
+  try {
+    shield.setPointerCapture(pointerId)
+  } catch {
+    // Synthetic events or unsupported capture: listeners on document still handle it.
+  }
+  let finished = false
   const finish = (done: boolean): void => {
+    if (finished) return
+    finished = true
+    activeFinish = undefined
     document.removeEventListener('pointermove', move, true)
     document.removeEventListener('pointerup', up, true)
+    document.removeEventListener('pointercancel', cancel, true)
     document.removeEventListener('keydown', key, true)
-    shield?.remove()
-    shield = undefined
+    window.removeEventListener('blur', cancel)
+    shield.removeEventListener('lostpointercapture', cancel)
+    try {
+      if (shield.hasPointerCapture(pointerId)) shield.releasePointerCapture(pointerId)
+    } catch {}
+    shield.remove()
+    if (dragShield === shield) dragShield = undefined
     region()?.removeAttribute('grove-split-dragging')
     end(done)
     dragging = false
@@ -331,29 +428,43 @@ function beginDrag(cursor: string, move: (e: PointerEvent) => void, end: (done: 
     }
     void refresh()
   }
+  activeFinish = finish
   const up = (): void => finish(true)
+  const cancel = (): void => finish(false)
   const key = (e: KeyboardEvent): void => {
     if (e.key === 'Escape') finish(false)
   }
   document.addEventListener('pointermove', move, true)
   document.addEventListener('pointerup', up, true)
+  document.addEventListener('pointercancel', cancel, true)
   document.addEventListener('keydown', key, true)
+  window.addEventListener('blur', cancel)
+  shield.addEventListener('lostpointercapture', cancel)
 }
 
 // ---- A pane's handle: rearrange, or take it out of the split ----
 
-function paneHandle(split: Split, entryId: string, r: Rect): HTMLElement {
-  const handle = el('div', 'grove-pane-header')
+function positionHandle(handle: HTMLElement, r: Rect): void {
   handle.style.left = `${((r.left + r.width / 2) * 100).toFixed(4)}%`
   handle.style.top = `calc(${(r.top * 100).toFixed(4)}% + ${r.top > EPS ? 'var(--split-gap) / 2' : '0px'})`
+}
+
+function paneHandle(_split: Split, entryId: string, r: Rect): HTMLElement {
+  const handle = el('div', 'grove-pane-header')
+  handle.dataset.entry = entryId
+  positionHandle(handle, r)
   const grip = el('button', 'rearrange')
+  grip.type = 'button'
   grip.title = 'Drag to move this pane'
+  grip.setAttribute('aria-label', 'Drag to move this pane')
   grip.append(svg(gripSvg))
   grip.addEventListener('pointerdown', (e) => {
     if (e.button === 0) rearrange(entryId, e)
   })
   const out = el('button', 'unsplit')
+  out.type = 'button'
   out.title = 'Take this tab out of the split'
+  out.setAttribute('aria-label', 'Take this tab out of the split')
   out.append(svg(expandSvg))
   out.addEventListener('click', () => send({ type: 'unsplit', entryId }))
   handle.append(grip, out)
@@ -366,36 +477,51 @@ function paneHandle(split: Split, entryId: string, r: Rect): HTMLElement {
 function rearrange(entryId: string, start: PointerEvent): void {
   start.preventDefault()
   const zone = el('div', 'grove-split-dropzone')
+  zone.hidden = true
   let command: HostCommand | undefined
   region()?.setAttribute('grove-split-rearranging', '')
   paneEntries().find(([id]) => id === entryId)?.[1]?.classList.add('grove-pane-dragged')
-  beginDrag('grabbing', (e) => {
-    command = undefined
-    zone.remove()
-    const box = region()!.getBoundingClientRect()
-    if (e.clientX < box.left) {
-      command = { type: 'unsplit', entryId }
-      return
+  beginDrag(
+    'grabbing',
+    start.pointerId,
+    (e) => {
+      command = undefined
+      const r = region()
+      if (!r) {
+        zone.hidden = true
+        return
+      }
+      const box = r.getBoundingClientRect()
+      if (e.clientX < box.left) {
+        zone.hidden = true
+        command = { type: 'unsplit', entryId }
+        return
+      }
+      const hit = paneAt(e.clientX, e.clientY, box)
+      if (!hit || hit.entryId === entryId) {
+        zone.hidden = true
+        return
+      }
+      const side = sideOf(hit.rect, e.clientX, e.clientY, REARRANGE_EDGE, box)
+      command = side
+        ? { type: 'splitBeside', entryId, targetId: hit.entryId, side }
+        : { type: 'swapPanes', entryId, otherId: hit.entryId }
+      zone.style.inset = inset(side ? half(hit.rect, side) : hit.rect)
+      zone.hidden = false
+      if (dragShield && zone.parentNode !== dragShield) dragShield.append(zone)
+    },
+    (done) => {
+      zone.remove()
+      region()?.removeAttribute('grove-split-rearranging')
+      region()?.shadowRoot?.querySelectorAll('.grove-pane-dragged').forEach((v) => v.classList.remove('grove-pane-dragged'))
+      if (done && command) send(command)
     }
-    const hit = paneAt(e.clientX, e.clientY)
-    if (!hit || hit.entryId === entryId) return
-    const side = sideOf(hit.rect, e.clientX, e.clientY, REARRANGE_EDGE)
-    command = side
-      ? { type: 'splitBeside', entryId, targetId: hit.entryId, side }
-      : { type: 'swapPanes', entryId, otherId: hit.entryId }
-    zone.style.inset = inset(side ? half(hit.rect, side) : hit.rect)
-    shield?.append(zone)
-  }, (done) => {
-    region()?.removeAttribute('grove-split-rearranging')
-    region()?.shadowRoot?.querySelectorAll('.grove-pane-dragged').forEach((v) => v.classList.remove('grove-pane-dragged'))
-    if (done && command) send(command)
-  })
+  )
 }
 
 // The pane at a point of the window, with its rect in fractions.
-function paneAt(x: number, y: number): { entryId: string; rect: Rect } | undefined {
-  if (!layout) return undefined
-  const box = region()!.getBoundingClientRect()
+function paneAt(x: number, y: number, box: DOMRect): { entryId: string; rect: Rect } | undefined {
+  if (!layout || box.width <= 0 || box.height <= 0) return undefined
   const fx = (x - box.left) / box.width
   const fy = (y - box.top) / box.height
   for (const [entryId, rect] of paneRects(layout)) {
@@ -406,8 +532,8 @@ function paneAt(x: number, y: number): { entryId: string; rect: Rect } | undefin
 
 // The edge of `r` a point is nearest, if it's within `edge` of it (a
 // fraction of the rect's size).
-function sideOf(r: Rect, x: number, y: number, edge: number): SplitSide | undefined {
-  const box = region()!.getBoundingClientRect()
+function sideOf(r: Rect, x: number, y: number, edge: number, box: DOMRect): SplitSide | undefined {
+  if (box.width <= 0 || box.height <= 0 || r.width <= 0 || r.height <= 0) return undefined
   const fx = ((x - box.left) / box.width - r.left) / r.width
   const fy = ((y - box.top) / box.height - r.top) / r.height
   const sides: [SplitSide, number][] = [
@@ -441,47 +567,48 @@ export const sidebarDrop = {
   // A drag from the sidebar started: the pages mustn't take the pointer.
   begin(): void {
     const root = region()?.shadowRoot
-    if (!root || shield) return
-    shield = el('div', 'grove-split-shield')
-    root.append(shield)
+    if (!root || dropShield) return
+    dropShield = el('div', 'grove-split-shield')
+    root.append(dropShield)
   },
 
   // The command a drop of `entryId` at (x, y) would send, showing where the
   // new pane would go: beside the pane under the pointer, in the outer
   // quarter of it (Zen's drop zones).
   over(entryId: string, x: number, y: number): HostCommand | undefined {
-    preview?.remove()
-    preview = undefined
+    const hide = (): undefined => {
+      if (preview) preview.hidden = true
+      return undefined
+    }
     const s = state
     const r = region()
-    if (!s || !r || !shield) return undefined
+    if (!s || !r || !dropShield) return hide()
     const box = r.getBoundingClientRect()
-    if (x < box.left || x > box.right || y < box.top || y > box.bottom) return undefined
-    if (s.essentials.some((e) => e.id === entryId)) return undefined
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom) return hide()
+    if (s.essentials.some((e) => e.id === entryId)) return hide()
     let target: { entryId: string; rect: Rect } | undefined
     if (s.split && layout) {
-      target = paneAt(x, y)
+      target = paneAt(x, y, box)
       const ids = leaves(layout)
-      if (!ids.includes(entryId) && ids.length >= MAX_SPLIT) return undefined
+      if (!ids.includes(entryId) && ids.length >= MAX_SPLIT) return hide()
     } else if (s.activeEntryId && s.workspace.entries.some((e) => e.id === s.activeEntryId)) {
       target = { entryId: s.activeEntryId, rect: { top: 0, left: 0, width: 1, height: 1 } }
     }
-    if (!target || target.entryId === entryId) return undefined
-    const side = sideOf(target.rect, x, y, DROP_EDGE)
-    if (!side) return undefined
-    preview = el('div', 'grove-split-preview')
+    if (!target || target.entryId === entryId) return hide()
+    const side = sideOf(target.rect, x, y, DROP_EDGE, box)
+    if (!side) return hide()
+    if (!preview) preview = el('div', 'grove-split-preview')
     preview.style.inset = inset(half(target.rect, side))
-    shield.append(preview)
+    preview.hidden = false
+    if (preview.parentNode !== dropShield) dropShield.append(preview)
     return { type: 'splitBeside', entryId, targetId: target.entryId, side }
   },
 
   end(): void {
     preview?.remove()
     preview = undefined
-    if (!dragging) {
-      shield?.remove()
-      shield = undefined
-    }
+    dropShield?.remove()
+    dropShield = undefined
   }
 }
 

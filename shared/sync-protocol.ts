@@ -11,10 +11,10 @@
 // only (the public one) wants an invite code in that hello, and only then.
 
 export const SYNC_PROTOCOL = 1
-// The biggest sealed blob the server takes.
-export const MAX_BLOB = 1 << 20
+// The biggest sealed blob the server takes (leaves headroom under Cloudflare's 1 MiB WS frame limit).
+export const MAX_BLOB = (1 << 20) - 4096
 // The most an account may keep on the server, snapshot and log together.
-export const MAX_ACCOUNT_BYTES = 64 << 20
+export const MAX_ACCOUNT_BYTES = 32 * MAX_BLOB
 
 // The public sync server, invite only.
 export const DEFAULT_SYNC_SERVER = 'https://grove-ui-sync.connerreplogle.workers.dev'
@@ -25,6 +25,7 @@ export type ClientMessage =
   // The device's whole state, sealed, as of change `seq`: the log up to
   // there can go.
   | { t: 'compact'; seq: number; blob: string }
+  | { t: 'ping' }
 
 export type ServerMessage =
   | { t: 'snapshot'; seq: number; blob: string }
@@ -34,6 +35,7 @@ export type ServerMessage =
   // `backlog`: how many changes the log holds now (servers deployed
   // before November 2026 leave it out).
   | { t: 'ack'; id: number; seq: number; backlog?: number }
+  | { t: 'pong' }
   // `code` says what went wrong, for devices to act on. (Servers deployed
   // before November 2026 send only the message, and close the connection
   // after every error.)

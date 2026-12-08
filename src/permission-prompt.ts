@@ -1,6 +1,6 @@
 // Grove's permission prompt. Chrome's own is a native bubble, which a
 // Webium window can't show; instead the page's request comes through the
-// host (see extension/permissions-main.js), and this window shows it when
+// host (see extension/src/permissions-main.ts), and this window shows it when
 // the page asking is the one on screen. Allow and Block are kept as
 // Chrome's site settings; closing the prompt decides nothing.
 import type { PermissionDecision, PermissionKind, PermissionRequest } from '../shared/protocol.ts'
@@ -74,17 +74,24 @@ function prompt(request: PermissionRequest): HTMLElement {
 
   const card = el('div', 'grove-permission')
   card.setAttribute('role', 'dialog')
+  const titleId = `grove-permission-title-${request.id}`
+  card.setAttribute('aria-labelledby', titleId)
   const head = el('div', 'grove-permission-head')
-  head.append(el('span', 'grove-permission-site', hostOf(request.origin)), el('span', 'grove-permission-wants', ' wants to'))
+  const title = el('span', 'grove-permission-title')
+  title.id = titleId
+  title.append(el('span', 'grove-permission-site', hostOf(request.origin)), el('span', 'grove-permission-wants', ' wants to'))
+  head.append(title)
   const close = el('button', 'grove-permission-close')
+  close.type = 'button'
   close.title = 'Not now'
+  close.setAttribute('aria-label', 'Dismiss')
   close.append(svg(icons.x))
   close.addEventListener('click', () => answer('dismiss'))
   head.append(close)
 
   const list = el('div', 'grove-permission-list')
   for (const kind of request.kinds) {
-    const [icon, what] = WHAT[kind]
+    const [icon, what] = WHAT[kind] ?? [icons.globe, kind]
     // Storage access is an embedded site asking about the page it's on.
     const label = kind === 'storageAccess' && request.topOrigin ? `${what} on ${hostOf(request.topOrigin)}` : what
     const row = el('div', 'grove-permission-row')
@@ -96,8 +103,10 @@ function prompt(request: PermissionRequest): HTMLElement {
 
   const buttons = el('div', 'grove-permission-buttons')
   const block = el('button', 'grove-permission-block', 'Block')
+  block.type = 'button'
   block.addEventListener('click', () => answer('block'))
   const allow = el('button', 'grove-permission-allow', 'Allow')
+  allow.type = 'button'
   allow.addEventListener('click', () => answer('allow'))
   buttons.append(block, allow)
 

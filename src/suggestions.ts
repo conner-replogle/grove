@@ -16,7 +16,7 @@
 import type { HistorySuggestion } from '../shared/protocol.ts'
 import { onSuggestions, send } from './host-client'
 import { patchMethod } from './patch'
-import { isNewTabSearch, matchOpened, searchbox } from './urlbar'
+import { isNewTabSearch, matchOpened, matchOpening, searchbox } from './urlbar'
 
 // A match as Webium's searchbox reads it (searchbox.mojom AutocompleteMatch).
 type Match = Record<string, unknown> & { destinationUrl: string; allowedToBeDefaultMatch?: boolean; type?: string }
@@ -47,7 +47,18 @@ const wired = new WeakSet<Element>()
 
 // The searchbox's page handler as Grove wraps it (translate), once wired.
 let wrapHandler: ((handler: Handler) => Handler) | undefined
-const wrapped = new WeakSet<object>()
+const wrapped = new WeakMap<Handler, Handler>()
+const isWrapped = new WeakSet<object>()
+function getWrapped(handler: Handler): Handler {
+  if (isWrapped.has(handler)) return handler
+  let w = wrapped.get(handler)
+  if (!w && wrapHandler) {
+    w = wrapHandler(handler)
+    wrapped.set(handler, w)
+    isWrapped.add(w)
+  }
+  return w ?? handler
+}
 
 export function suggestFromHistory(): void {
   suggestWhenEmptied()
@@ -66,10 +77,7 @@ export function suggestFromHistory(): void {
       get: () => {
         const box = searchbox() as unknown as Box | null
         if (box && wired.has(box)) return box.pageHandler()
-        if (own && wrapHandler && !wrapped.has(own)) {
-          own = wrapHandler(own)
-          wrapped.add(own)
-        }
+        if (own && wrapHandler) own = getWrapped(own)
         return own
       },
       set: (h: Handler | undefined) => {
@@ -99,11 +107,17 @@ export function suggestFromHistory(): void {
     clearTimeout(heldTimer)
     heldTimer = setTimeout(release, 1500)
   }
+  const clearHeld = (): void => {
+    clearTimeout(heldTimer)
+    heldTimer = undefined
+    heldEnter = undefined
+  }
   // Hands the Enter back to the searchbox's own wait, and lets the
   // searchbox take the results (Grove's in them by now, or not coming) as
   // new: it then opens the first row for that Enter.
   const release = (): void => {
     clearTimeout(heldTimer)
+    heldTimer = undefined
     if (!heldEnter || !box || !chromeResult) return
     box.lastIgnoredEnterEvent_ = heldEnter
     heldEnter = undefined
@@ -113,14 +127,14 @@ export function suggestFromHistory(): void {
   const wire = (): void => {
     const el = searchbox() as unknown as Box | null
     if (!el || wired.has(el)) return
-    wired.add(el)
-    box = el
     // Lit keeps `result` as an accessor on the class; this one on the
     // element merges Grove's suggestions into every result Chrome sets.
     let proto: object | null = Object.getPrototypeOf(el)
     let desc: PropertyDescriptor | undefined
     while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, 'result'))) proto = Object.getPrototypeOf(proto)
     if (!desc?.set || !desc.get) return
+    wired.add(el)
+    box = el
     const { get, set } = desc
     Object.defineProperty(el, 'result', {
       configurable: true,
@@ -146,6 +160,10 @@ export function suggestFromHistory(): void {
     el.addEventListener(
       'keydown',
       (e) => {
+        if (e.key === 'Escape') {
+          clearHeld()
+          return
+        }
         if (e.key !== 'Enter' || e.isComposing || groveReady() || !('lastIgnoredEnterEvent_' in el)) return
         const chromeReady = el.activeQueryId === -1 || el.result?.queryId === el.activeQueryId
         if (!chromeReady || el.selectedMatchIndex > 0) return
@@ -155,15 +173,17 @@ export function suggestFromHistory(): void {
       },
       true
     )
+    el.addEventListener('focusout', clearHeld)
     const own = el.pageHandler.bind(el)
     wrapHandler = (handler) =>
       translate(handler, () => sources, forget, (queryId, preventInline) => {
         fillable.set(queryId, !preventInline)
         for (const id of fillable.keys()) if (id < queryId - 20) fillable.delete(id)
       })
-    el.pageHandler = () => wrapHandler!(own())
+    el.pageHandler = () => getWrapped(own())
     el.addEventListener('query-autocomplete', (e) => {
       // An empty box too: the host answers with the most frecent pages.
+      clearHeld()
       const input = (e as CustomEvent<{ inputValue: string }>).detail?.inputValue ?? ''
       asked = input
       send({ type: 'suggest', input })
@@ -180,7 +200,8 @@ export function suggestFromHistory(): void {
   onSuggestions((input, list) => {
     wire()
     latest = { input, list }
-    if (!box || !chromeResult || chromeResult.input !== input || chromeResult.queryId !== box.activeQueryId) return
+    if (!box || !chromeResult || chromeResult.input !== input) return
+    if (box.activeQueryId !== -1 && chromeResult.queryId !== box.activeQueryId) return
     if (heldEnter) return release()
     // Chrome's results for this text came first: show them again with
     // Grove's, and let the searchbox pick the default (and fill it in) as
@@ -356,6 +377,7 @@ function translate(
             const button = a[i + 3]
             const m = (a[i + 4] ?? {}) as { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }
             const newTab = isNewTabSearch() || !!(m.ctrlKey || m.metaKey || m.shiftKey) || button === 1
+            if (key === 'openAutocompleteMatch') matchOpening()
             send({ type: 'open', url: src.grove.url, newTab })
             if (key === 'openAutocompleteMatch') matchOpened()
             return
@@ -367,6 +389,7 @@ function translate(
           if (isNewTabSearch() && typeof a[i + 4] === 'object') {
             a = a.map((x, j) => (j === i + 4 ? NEW_TAB_MODIFIERS : j === i + 5 && typeof x === 'boolean' ? false : x))
           }
+          matchOpening()
           const r = call(...(src ? withLine(a, i, src.chrome) : a))
           matchOpened()
           return r

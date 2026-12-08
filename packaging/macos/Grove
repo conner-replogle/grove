@@ -1,6 +1,6 @@
 #!/bin/sh
 # Grove.app's main executable: starts Grove from the app bundle that
-# scripts/bundle.mjs made out of Chromium.app:
+# scripts/bundle.ts made out of Chromium.app:
 #
 #   Contents/MacOS/Chromium    the pinned Chromium
 #   Contents/Resources/node/   the pinned Node
@@ -18,11 +18,17 @@ res="$contents/Resources"
 data="$HOME/Library/Application Support/Grove"
 node="$res/node/bin/node"
 
+# Whether a process is running with this exact command prefix (literal match,
+# no regex interpretation of special characters in $contents).
+has_proc() {
+  ps -eo args= 2>/dev/null | awk -v pat="$1" 'index($0, pat) == 1 { found=1; exit } END { exit !found }'
+}
+
 # Whether no process runs this binary (a restart's Chrome takes a moment
 # to go).
 gone() {
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -f "$1" >/dev/null 2>&1 || return 0
+    has_proc "$1" || return 0
     sleep 0.5
   done
   return 1
@@ -32,11 +38,17 @@ gone() {
 # Grove.app.new. Swap it in once nothing runs from this bundle, then start it.
 if [ -f "$bundle.new/Contents/Resources/bundle.json" ] && gone "$contents/MacOS/Chromium "; then
   rm -rf "$bundle.old"
-  mv "$bundle" "$bundle.old" && mv "$bundle.new" "$bundle" && rm -rf "$bundle.old"
-  exec "$bundle/Contents/MacOS/Grove" "$@"
+  if mv "$bundle" "$bundle.old"; then
+    if mv "$bundle.new" "$bundle"; then
+      rm -rf "$bundle.old"
+      exec "$bundle/Contents/MacOS/Grove" "$@"
+    else
+      mv "$bundle.old" "$bundle" || true
+    fi
+  fi
 fi
 
-version() { "$node" -p "try { require('$1/package.json').version } catch { '0.0.0' }"; }
+version() { "$node" -e 'try { console.log(require(process.argv[1] + "/package.json").version) } catch { console.log("0.0.0") }' "$1"; }
 newer() {
   "$node" -e '
     const p = (v) => v.split(/[-+]/)[0].split(".").map(Number)
@@ -50,7 +62,7 @@ mkdir -p "$data"
 # installer asked for it (use-bundle-app: a reinstall, or an older release).
 bundle_app="$res/app"
 use_bundle=false
-if [ -f "$data/use-bundle-app" ] || [ ! -f "$data/app/launcher/grove.mjs" ]; then
+if [ -f "$data/use-bundle-app" ] || [ ! -f "$data/app/launcher/grove.ts" ]; then
   use_bundle=true
   rm -f "$data/skip-version"
 elif [ "$(version "$bundle_app")" != "$(cat "$data/skip-version" 2>/dev/null || true)" ] &&
@@ -75,8 +87,8 @@ mkdir -p "$(dirname "$log")"
 # back, and its version is skipped (host/updates.ts doesn't offer it
 # again). A start while Grove runs only hands it a link: not counted.
 case "${1:-}" in sync | mcp) ;; *)
-  if [ ! -f "$data/app/.healthy" ] && [ -f "$data/app.old/launcher/grove.mjs" ] &&
-    ! pgrep -f "$contents/MacOS/Chromium " >/dev/null 2>&1; then
+  if [ ! -f "$data/app/.healthy" ] && [ -f "$data/app.old/launcher/grove.ts" ] &&
+    ! has_proc "$contents/MacOS/Chromium "; then
     starts="$(cat "$data/app/.starts" 2>/dev/null || echo 0)"
     if [ "$starts" -ge 2 ]; then
       bad="$(version "$data/app")"
@@ -98,5 +110,5 @@ export GROVE_BUNDLE="$bundle"
 export GROVE_RELAUNCH="$self"
 
 # sync and mcp talk on stdio.
-case "${1:-}" in sync | mcp) exec "$node" "$data/app/launcher/grove.mjs" "$@" ;; esac
-exec "$node" "$data/app/launcher/grove.mjs" "$@" >>"$log" 2>&1
+case "${1:-}" in sync | mcp) exec "$node" "$data/app/launcher/grove.ts" "$@" ;; esac
+exec "$node" "$data/app/launcher/grove.ts" "$@" >>"$log" 2>&1

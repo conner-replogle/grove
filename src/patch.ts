@@ -34,6 +34,7 @@ export function patchMethod<T extends unknown[], R, E extends Element = Element>
   whenDefined(tag, (ctor) => {
     const proto = ctor.prototype as Record<string, (...args: T) => R>
     const original = proto[name]
+    if (typeof original !== 'function') return
     proto[name] = function (this: E, ...args: T) {
       return impl.call(this, original.bind(this) as (...args: T) => R, ...args)
     }
@@ -48,8 +49,15 @@ export function patchMethod<T extends unknown[], R, E extends Element = Element>
 const beforeDefine = new Map<string, ((ctor: CustomElementConstructor) => void)[]>()
 const define = customElements.define.bind(customElements)
 customElements.define = (name: string, ctor: CustomElementConstructor, options?: ElementDefinitionOptions): void => {
-  for (const fn of beforeDefine.get(name) ?? []) fn(ctor)
+  const hooks = beforeDefine.get(name)
   beforeDefine.delete(name)
+  for (const fn of hooks ?? []) {
+    try {
+      fn(ctor)
+    } catch (err) {
+      console.error('[grove] beforeDefine hook error for', name, err)
+    }
+  }
   define(name, ctor, options)
 }
 

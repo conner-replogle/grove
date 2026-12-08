@@ -84,6 +84,17 @@ describe('HistoryIndex.suggest', () => {
     i.remove(['https://watch.example.dev/', 'http://watch.example.dev/', 'https://watch.example.dev/web/#/video', 'https://watch.example.dev/web/#/home'])
     expect(i.suggest('watch.', now)[0]?.text).not.toBe('watch.example.dev')
   })
+
+  it('matches mixed-case paths/queries and preserves localhost ports for autofill', () => {
+    const i = new HistoryIndex()
+    i.load([
+      { url: 'https://docs.example.com/API/Guide?Section=Intro', title: 'API Guide', visitCount: 5, typedCount: 2, lastVisitTime: at(0) },
+      { url: 'http://localhost:3000/dashboard', title: 'Local App', visitCount: 10, typedCount: 5, lastVisitTime: at(0) }
+    ])
+    expect(i.suggest('api/guide', now)[0]?.url).toBe('https://docs.example.com/API/Guide?Section=Intro')
+    expect(i.suggest('section=intro', now)[0]?.url).toBe('https://docs.example.com/API/Guide?Section=Intro')
+    expect(i.suggest('localhost:30', now)[0]).toMatchObject({ autofill: true, text: 'localhost:3000' })
+  })
 })
 
 describe('HistoryIndex.recent', () => {

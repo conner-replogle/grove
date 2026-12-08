@@ -43,7 +43,7 @@ installs it in `%LOCALAPPDATA%\Programs\Grove` with a Start menu shortcut and
 an entry in Settings > Apps that uninstalls it (no administrator rights). A
 release bundles everything Grove needs: a pinned ungoogled-chromium and
 Node (`packaging/pins.json`) and Grove itself, under Grove's name and icon
-(`branding/`, made by `scripts/icons.mjs`). The Mac app is signed ad hoc,
+(`branding/`, made by `scripts/icons.ts`). The Mac app is signed ad hoc,
 not with an Apple Developer ID.
 
 The bundle's start script (`packaging/linux/grove`, `packaging/macos/Grove`,
@@ -71,8 +71,8 @@ pnpm release 0.2.0     # = scripts/release.sh: tests, tag v0.2.0, push
 
 The tag starts the Release workflow (`.github/workflows/release.yml`), which
 builds the UI tarball `grove-ui-<version>.tar.gz`, a bundle per platform
-(`scripts/bundle.mjs`) and the DMGs, and publishes them with `install.sh`
-and `SHA256SUMS`. `node scripts/bundle.mjs linux-x64` builds one locally
+(`scripts/bundle.ts`) and the DMGs, and publishes them with `install.sh`
+and `SHA256SUMS`. `node scripts/bundle.ts linux-x64` builds one locally
 (macOS bundles need macOS; Windows bundles need Go, and build anywhere).
 
 An installed Grove checks GitHub's latest release a minute after launch and
@@ -84,7 +84,7 @@ No token is needed; `GROVE_GITHUB_TOKEN`/`GITHUB_TOKEN` is sent if set.
 
 ## Layout
 
-- `launcher/` — starts the browser and injects the UI (`cdp.mjs` is the pipe client)
+- `launcher/` — starts the browser and injects the UI (`cdp.ts` is the pipe client)
 - `src/main.ts` — entry point, runs inside `chrome://webui-browser`
 - `src/patch.ts` — hooks into Webium's Lit components (extra styles, method patches)
 - `src/styles/` — CSS added to Webium's components
@@ -152,7 +152,7 @@ own, over MCP:
 
     claude mcp add --scope user grove -- grove mcp
 
-`grove mcp` (`launcher/mcp.mjs`) joins the agent's stdio to a socket only
+`grove mcp` (`launcher/mcp.ts`) joins the agent's stdio to a socket only
 this user can open (in `$XDG_RUNTIME_DIR`), starting Grove if it isn't
 running; `host/agents.ts` serves the tools (open_tab, snapshot, click,
 type, press, screenshot, ...). An agent's tabs live in the Agents

@@ -18,11 +18,13 @@ export interface RoomStore {
   put(key: string, value: string): void
   // Adds a change and returns its number, one past the last ever given.
   append(blob: string): number
-  since(seq: number): { seq: number; blob: string }[]
+  since(seq: number): Iterable<{ seq: number; blob: string }>
   dropThrough(seq: number): void
   count(): number
   // The log's size, in characters of sealed blobs.
   bytes(): number
+  // Optional: snapshot size without loading the entire blob into memory.
+  snapshotBytes?(): number
 }
 
 export interface RoomOptions {
@@ -44,10 +46,18 @@ async function sha256(s: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
+function sameHash(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
 export class Room {
   private readonly store: RoomStore
   private readonly redeem?: (invite: string) => Promise<boolean>
   private readonly maxAccountBytes: number
+  private claiming?: Promise<void>
 
   constructor(store: RoomStore, opts: RoomOptions = {}) {
     this.store = store
@@ -71,24 +81,47 @@ export class Room {
     const refuse = (message: string, code: SyncErrorCode, id?: number) => send({ t: 'error', message, code, id })
     let msg: ClientMessage
     try {
-      msg = JSON.parse(data)
+      const parsed: unknown = JSON.parse(data)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fail('bad message')
+      msg = parsed as ClientMessage
     } catch {
       return fail('not JSON')
+    }
+    if (msg.t === 'ping') {
+      send({ t: 'pong' })
+      return
     }
     if (msg.t === 'hello') {
       if (msg.v !== SYNC_PROTOCOL) return fail(`unsupported protocol ${msg.v}`)
       if (typeof msg.token !== 'string' || msg.token.length < 20) return fail('bad token', 'auth')
       // The first device to connect sets the account's token, with an
-      // invite if the server wants one.
+      // invite if the server wants one. Serialize first-token setup so two
+      // concurrent hellos never redeem two invites for one account.
       const hash = await sha256(msg.token)
+      if (this.claiming) await this.claiming.catch(() => {})
       if (!this.store.get('token') && this.redeem) {
         if (typeof msg.invite !== 'string' || !msg.invite.trim()) return fail('this server is invite only: give an invite code', 'auth')
-        if (!(await this.redeem(msg.invite.trim()))) return fail('that invite code is used up or unknown', 'auth')
+        const invite = msg.invite.trim()
+        let ok = false
+        let release!: () => void
+        this.claiming = new Promise<void>((r) => (release = r))
+        try {
+          if (!this.store.get('token')) {
+            ok = await this.redeem(invite)
+            if (ok) this.store.put('token', hash)
+          } else {
+            ok = true
+          }
+        } finally {
+          release()
+          this.claiming = undefined
+        }
+        if (!ok) return fail('that invite code is used up or unknown', 'auth')
       }
       // Another device may have set it while the invite was checked.
       const known = this.store.get('token')
       if (!known) this.store.put('token', hash)
-      else if (known !== hash) return fail('wrong token for this account', 'auth')
+      else if (!sameHash(known, hash)) return fail('wrong token for this account', 'auth')
       peer.authed = true
       const head = this.head()
       let cursor = Number.isInteger(msg.cursor) && msg.cursor >= 0 && msg.cursor <= head ? msg.cursor : 0
@@ -105,13 +138,20 @@ export class Room {
     if (msg.t === 'push') {
       if (typeof msg.blob !== 'string') return fail('bad blob')
       if (msg.blob.length > MAX_BLOB) return refuse('that change is too big', 'too_big', msg.id)
-      const kept = this.store.bytes() + (this.store.get('snapshot')?.length ?? 0)
+      const snapBytes = this.store.snapshotBytes ? this.store.snapshotBytes() : (this.store.get('snapshot')?.length ?? 0)
+      const kept = this.store.bytes() + snapBytes
       if (kept + msg.blob.length > this.maxAccountBytes) return refuse('this account is full on the server', 'full', msg.id)
       const seq = this.store.append(msg.blob)
       this.store.put('head', String(seq))
       send({ t: 'ack', id: msg.id, seq, backlog: this.store.count() })
       const change = JSON.stringify({ t: 'change', seq, blob: msg.blob } satisfies ServerMessage)
-      for (const other of peers) if (other !== peer && other.authed) other.send(change)
+      for (const other of peers) {
+        if (other !== peer && other.authed) {
+          try {
+            other.send(change)
+          } catch {}
+        }
+      }
       return
     }
     if (msg.t === 'compact') {

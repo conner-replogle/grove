@@ -3,8 +3,8 @@
 // <profile>/grove-workers-ai.json (readable only by the user). It stays on
 // this device; the windows only learn whether there is one, and the
 // account id.
-import { chmodSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { WorkersAiStatus } from '../shared/protocol.ts'
 import type { AiRunner } from './organize-ai.ts'
 
@@ -27,8 +27,12 @@ export function readWorkersAiKey(profile: string): WorkersAiKey | undefined {
 }
 
 export function writeWorkersAiKey(profile: string, key: WorkersAiKey): void {
-  writeFileSync(keyPath(profile), JSON.stringify(key, null, 1) + '\n', { mode: 0o600 })
-  chmodSync(keyPath(profile), 0o600)
+  const path = keyPath(profile)
+  mkdirSync(dirname(path), { recursive: true })
+  const tmp = `${path}.tmp`
+  writeFileSync(tmp, JSON.stringify(key, null, 1) + '\n', { mode: 0o600 })
+  chmodSync(tmp, 0o600)
+  renameSync(tmp, path)
 }
 
 export function removeWorkersAiKey(profile: string): void {
@@ -49,6 +53,14 @@ interface CfResponse<T> {
   errors?: { code?: number; message?: string }[]
 }
 
+class CfHttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 async function call<T>(key: WorkersAiKey, path: string, init: RequestInit = {}, timeoutMs = 30_000): Promise<T> {
   const res = await fetch(`${API}${path}`, {
     ...init,
@@ -58,7 +70,7 @@ async function call<T>(key: WorkersAiKey, path: string, init: RequestInit = {}, 
   const body = (await res.json().catch(() => ({}))) as CfResponse<T>
   if (!res.ok || body.success === false) {
     const why = body.errors?.map((e) => e.message).filter(Boolean).join('; ')
-    throw new Error(`Cloudflare: ${res.status}${why ? ` ${why}` : ''}`)
+    throw new CfHttpError(res.status, `Cloudflare: ${res.status}${why ? ` ${why}` : ''}`)
   }
   return body.result as T
 }
@@ -66,12 +78,21 @@ async function call<T>(key: WorkersAiKey, path: string, init: RequestInit = {}, 
 // Whether Cloudflare takes the token: account tokens and user tokens are
 // checked in different places.
 export async function verifyKey(key: WorkersAiKey): Promise<void> {
+  const checkStatus = (res: { status?: string } | undefined) => {
+    if (res?.status && res.status !== 'active') throw new Error(`Cloudflare API token is ${res.status}.`)
+  }
   try {
-    await call(key, `/accounts/${key.accountId}/tokens/verify`, {}, 10_000)
-  } catch {
-    await call(key, '/user/tokens/verify', {}, 10_000).catch(() => {
-      throw new Error('Cloudflare doesn’t take that API token for this account.')
-    })
+    checkStatus(await call<{ status?: string }>(key, `/accounts/${key.accountId}/tokens/verify`, {}, 10_000))
+    return
+  } catch (e) {
+    if (!(e instanceof CfHttpError)) throw e
+    if (e.status !== 400 && e.status !== 401 && e.status !== 403 && e.status !== 404) throw e
+  }
+  try {
+    checkStatus(await call<{ status?: string }>(key, '/user/tokens/verify', {}, 10_000))
+  } catch (e) {
+    if (e instanceof CfHttpError) throw new Error('Cloudflare doesn’t take that API token for this account.')
+    throw e
   }
 }
 
@@ -88,6 +109,7 @@ export class WorkersAiKeys {
   private key?: WorkersAiKey
   private busy = false
   private error?: string
+  private gen = 0
   private readonly profile: string
   private readonly changed: () => void
 
@@ -107,23 +129,30 @@ export class WorkersAiKeys {
 
   async set(accountId: string, token: string): Promise<void> {
     if (this.busy) return
+    const myGen = ++this.gen
     this.busy = true
     this.error = undefined
     this.changed()
     try {
       const key = checkKey(accountId, token)
       await verifyKey(key)
+      if (this.gen !== myGen) return
       writeWorkersAiKey(this.profile, key)
       this.key = key
     } catch (e) {
+      if (this.gen !== myGen) return
       this.error = e instanceof Error ? e.message : String(e)
     } finally {
-      this.busy = false
-      this.changed()
+      if (this.gen === myGen) {
+        this.busy = false
+        this.changed()
+      }
     }
   }
 
   clear(): void {
+    this.gen++
+    this.busy = false
     removeWorkersAiKey(this.profile)
     this.key = undefined
     this.error = undefined

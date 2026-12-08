@@ -10,8 +10,11 @@
 // Grove also keeps them up to date (extensions.ts).
 import { createHash, createPublicKey, verify } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, normalize, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
+
+const MAX_FILE_BYTES = 128 * 1024 * 1024
+const MAX_TOTAL_BYTES = 512 * 1024 * 1024
 
 // The Web Store page of an extension: chromewebstore.google.com/detail/<slug>/<id>
 // (or the old chrome.google.com/webstore/detail/...).
@@ -49,14 +52,15 @@ export function readCrx(buf: Buffer): Crx {
   const version = buf.readUInt32LE(4)
   if (version !== 3) throw new Error(`CRX version ${version}; Grove reads version 3`)
   const headerSize = buf.readUInt32LE(8)
+  if (12 + headerSize > buf.length) throw new Error('bad CRX header')
   const header = buf.subarray(12, 12 + headerSize)
   const zip = buf.subarray(12 + headerSize)
 
   const proofs: { publicKey: Buffer; signature: Buffer }[] = []
   let signedData: Buffer | undefined
   for (const [field, value] of protoFields(header)) {
-    if (field === 2) {
-      // AsymmetricKeyProof { 1: public_key, 2: signature } (sha256_with_rsa)
+    if (field === 2 || field === 3) {
+      // AsymmetricKeyProof { 1: public_key, 2: signature } (2: sha256_with_rsa, 3: sha256_with_ecdsa)
       const p = new Map(protoFields(value))
       if (p.get(1) && p.get(2)) proofs.push({ publicKey: p.get(1)!, signature: p.get(2)! })
     } else if (field === 10000) {
@@ -85,6 +89,7 @@ function* protoFields(buf: Buffer): Generator<[number, Buffer]> {
     let n = 0
     let shift = 0
     for (;;) {
+      if (shift > 56) throw new Error('bad CRX header')
       const b = buf[at++]
       if (b === undefined) throw new Error('bad CRX header')
       n += (b & 0x7f) * 2 ** shift
@@ -98,12 +103,17 @@ function* protoFields(buf: Buffer): Generator<[number, Buffer]> {
     const wire = key & 7
     if (wire === 2) {
       const len = varint()
+      if (len < 0 || at + len > buf.length) throw new Error('bad CRX header')
       yield [field, buf.subarray(at, at + len)]
       at += len
     } else if (wire === 0) varint()
-    else if (wire === 5) at += 4
-    else if (wire === 1) at += 8
-    else throw new Error('bad CRX header')
+    else if (wire === 5) {
+      if (at + 4 > buf.length) throw new Error('bad CRX header')
+      at += 4
+    } else if (wire === 1) {
+      if (at + 8 > buf.length) throw new Error('bad CRX header')
+      at += 8
+    } else throw new Error('bad CRX header')
   }
 }
 
@@ -112,7 +122,7 @@ export function unzip(zip: Buffer, dir: string): string[] {
   // The end of central directory record, searched from the end.
   let end = -1
   for (let i = zip.length - 22; i >= Math.max(0, zip.length - 22 - 0xffff); i--) {
-    if (zip.readUInt32LE(i) === 0x06054b50) {
+    if (zip.readUInt32LE(i) === 0x06054b50 && i + 22 + zip.readUInt16LE(i + 20) === zip.length) {
       end = i
       break
     }
@@ -120,30 +130,44 @@ export function unzip(zip: Buffer, dir: string): string[] {
   if (end < 0) throw new Error('not a zip')
   const count = zip.readUInt16LE(end + 10)
   let at = zip.readUInt32LE(end + 16)
-  const root = normalize(dir) + sep
+  const base = resolve(dir)
+  const root = base.endsWith(sep) ? base : base + sep
   const files: string[] = []
+  let totalBytes = 0
   for (let i = 0; i < count; i++) {
-    if (zip.readUInt32LE(at) !== 0x02014b50) throw new Error('bad zip directory')
+    if (at + 46 > zip.length || zip.readUInt32LE(at) !== 0x02014b50) throw new Error('bad zip directory')
     const method = zip.readUInt16LE(at + 10)
     const compressed = zip.readUInt32LE(at + 20)
     const nameLen = zip.readUInt16LE(at + 28)
     const extraLen = zip.readUInt16LE(at + 30)
     const commentLen = zip.readUInt16LE(at + 32)
     const local = zip.readUInt32LE(at + 42)
+    if (at + 46 + nameLen + extraLen + commentLen > zip.length) throw new Error('bad zip directory')
     const name = zip.toString('utf8', at + 46, at + 46 + nameLen)
     at += 46 + nameLen + extraLen + commentLen
 
-    const target = normalize(join(dir, name))
+    const target = resolve(base, name)
     if (!target.startsWith(root)) throw new Error(`the zip has a path outside it: ${name}`)
     if (name.endsWith('/')) {
       mkdirSync(target, { recursive: true })
       continue
     }
-    if (zip.readUInt32LE(local) !== 0x04034b50) throw new Error('bad zip entry')
+    if (local + 30 > zip.length || zip.readUInt32LE(local) !== 0x04034b50) throw new Error('bad zip entry')
     const dataAt = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28)
+    if (dataAt + compressed > zip.length) throw new Error('bad zip entry')
     const raw = zip.subarray(dataAt, dataAt + compressed)
-    const data = method === 0 ? raw : method === 8 ? inflateRawSync(raw) : undefined
-    if (!data) throw new Error(`the zip uses compression ${method}`)
+    const remaining = Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - totalBytes)
+    if (remaining <= 0) throw new Error('the zip is too large')
+    const data =
+      method === 0
+        ? raw.length <= remaining
+          ? raw
+          : undefined
+        : method === 8
+          ? inflateRawSync(raw, { maxOutputLength: remaining })
+          : undefined
+    if (!data) throw new Error(method === 0 ? 'the zip is too large' : `the zip uses compression ${method}`)
+    totalBytes += data.length
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, data)
     files.push(name)

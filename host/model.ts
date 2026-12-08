@@ -30,8 +30,10 @@ export function createBlankWorkspace(model: Model, isPrivate = false): [Model, s
   return [{ ...model, workspaces: [...model.workspaces, ws] }, ws.id]
 }
 
-// The user's workspaces: all but blank windows'.
+// The user's workspaces: all but blank windows' (includes Agents when shown).
 export const realWorkspaces = (model: Model): Workspace[] => model.workspaces.filter((w) => !w.blank)
+// Permanent user workspaces: neither blank windows' nor the Agents workspace.
+export const userWorkspaces = (model: Model): Workspace[] => model.workspaces.filter((w) => !w.blank && !w.agent)
 
 // Agents' tabs (host/agents.ts): its own workspace, made when an agent
 // first opens a page.
@@ -72,11 +74,12 @@ function nextColor(used: string[]): Color {
 }
 
 export function createWorkspace(model: Model, name?: string, color?: WorkspaceColor, icon?: string): [Model, string] {
-  const real = realWorkspaces(model)
-  const ws = newWorkspace(name?.trim() || `Workspace ${real.length + 1}`, color ?? nextColor(real.map((w) => w.color)))
+  const user = userWorkspaces(model)
+  const ws = newWorkspace(name?.trim() || `Workspace ${user.length + 1}`, color ?? nextColor(user.map((w) => w.color)))
   if (icon?.trim()) ws.icon = icon.trim()
-  // Before blank windows' workspaces, which come last.
-  return [{ ...model, workspaces: [...real, ws, ...model.workspaces.filter((w) => w.blank)] }, ws.id]
+  // Before Agents and blank windows' workspaces, which come last.
+  const tail = model.workspaces.filter((w) => w.agent || w.blank)
+  return [{ ...model, workspaces: [...user, ws, ...tail] }, ws.id]
 }
 
 export interface WorkspacePatch {
@@ -112,19 +115,32 @@ export function recolorWorkspace(model: Model, id: string, color: WorkspaceColor
 
 export function moveWorkspace(model: Model, id: string, toIndex: number): Model {
   const ws = getWorkspace(model, id)
-  const rest = model.workspaces.filter((w) => w.id !== id)
-  const index = clamp(toIndex, 0, rest.length)
-  return { ...model, workspaces: [...rest.slice(0, index), ws, ...rest.slice(index)] }
+  if (ws.blank) {
+    const rest = model.workspaces.filter((w) => w.id !== id)
+    const index = clamp(toIndex, 0, rest.length)
+    return { ...model, workspaces: [...rest.slice(0, index), ws, ...rest.slice(index)] }
+  }
+  const restReal = model.workspaces.filter((w) => !w.blank && w.id !== id)
+  const blanks = model.workspaces.filter((w) => w.blank)
+  const index = clamp(toIndex, 0, restReal.length)
+  return { ...model, workspaces: [...restReal.slice(0, index), ws, ...restReal.slice(index), ...blanks] }
 }
 
-// The last workspace can't be deleted. Its tabs go with it. (A blank
+// The last user workspace can't be deleted. Its tabs go with it. (A blank
 // window's goes whenever its window closes.)
 export function deleteWorkspace(model: Model, id: string): Model {
-  const real = realWorkspaces(model)
-  const index = real.findIndex((w) => w.id === id)
-  if (index < 0) return { ...model, workspaces: model.workspaces.filter((w) => w.id !== id) }
-  if (real.length <= 1) return model
-  const rest = real.filter((w) => w.id !== id)
+  const ws = model.workspaces.find((w) => w.id === id)
+  if (!ws) return model
+  if (ws.blank) return { ...model, workspaces: model.workspaces.filter((w) => w.id !== id) }
+  const user = userWorkspaces(model)
+  if (ws.agent) {
+    const lastActiveWorkspaceId =
+      model.lastActiveWorkspaceId === id ? (user[0]?.id ?? model.lastActiveWorkspaceId) : model.lastActiveWorkspaceId
+    return { ...model, workspaces: model.workspaces.filter((w) => w.id !== id), lastActiveWorkspaceId }
+  }
+  const index = user.findIndex((w) => w.id === id)
+  if (index < 0 || user.length <= 1) return model
+  const rest = user.filter((w) => w.id !== id)
   const lastActiveWorkspaceId =
     model.lastActiveWorkspaceId === id ? rest[Math.min(index, rest.length - 1)].id : model.lastActiveWorkspaceId
   return { ...model, workspaces: model.workspaces.filter((w) => w.id !== id), lastActiveWorkspaceId }
@@ -164,7 +180,7 @@ export function addEntry(ws: Workspace, init: NewEntry, place: Placement = {}): 
     url: init.url,
     title: init.title ?? '',
     pinned: place.pinned ?? false,
-    groupId: place.groupId ?? (after && !place.pinned ? after.groupId : undefined),
+    groupId: place.groupId ?? (after && !place.pinned && !after.pinned ? after.groupId : undefined),
     history: init.history ?? [],
     historyIndex: init.historyIndex ?? -1,
     lastActive: 0
@@ -238,8 +254,10 @@ export function placeEntry(ws: Workspace, id: string, to: Drop): Workspace {
   const rest = ws.entries.filter((e) => e.id !== id)
   let index = to.beforeId ? rest.findIndex((e) => e.id === to.beforeId) : -1
   if (index < 0) {
-    if (to.groupId) index = rest.findLastIndex((e) => e.groupId === to.groupId) + 1 || rest.length
-    else if (to.pinned) index = rest.filter((e) => e.pinned).length
+    if (to.groupId) {
+      const last = rest.findLastIndex((e) => e.groupId === to.groupId)
+      index = last >= 0 ? last + 1 : ws.entries.findIndex((e) => e.id === id)
+    } else if (to.pinned) index = rest.filter((e) => e.pinned).length
     else index = rest.length
   }
   return moveEntry(ws, id, { index, pinned: to.pinned, groupId: to.groupId })
@@ -270,13 +288,17 @@ export function setGroupPinned(ws: Workspace, groupId: string, pinned: boolean):
   return placeGroup(ws, groupId, pinned ? undefined : firstTab, pinned)
 }
 
-// Pinning puts the entry at the end of the pinned tabs; unpinning at the
-// start of the others.
+// Pinning puts the entry (and any split partners) at the end of the pinned
+// tabs; unpinning puts them at the start of the others.
 export function setPinned(ws: Workspace, id: string, pinned: boolean): Workspace {
   const entry = ws.entries.find((e) => e.id === id)
   if (!entry || entry.pinned === pinned) return ws
-  const pinnedCount = ws.entries.filter((e) => e.pinned && e.id !== id).length
-  return moveEntry(ws, id, { index: pinnedCount, pinned })
+  const members = new Set(splitMembers(ws, id))
+  const moving = ws.entries.filter((e) => members.has(e.id)).map((e) => ({ ...e, pinned, groupId: undefined }))
+  const rest = ws.entries.filter((e) => !members.has(e.id))
+  const pinnedCount = rest.filter((e) => e.pinned).length
+  rest.splice(pinnedCount, 0, ...moving)
+  return normalize({ ...ws, entries: rest })
 }
 
 // ---- Groups (folders) ----
@@ -357,13 +379,23 @@ export function normalize(ws: Workspace): Workspace {
   clean = gatherSplits(clean, splits)
 
   const gather = (list: Entry[]): Entry[] => {
+    const byGroup = new Map<string, Entry[]>()
+    for (const e of list) {
+      if (!e.groupId) continue
+      let g = byGroup.get(e.groupId)
+      if (!g) {
+        g = []
+        byGroup.set(e.groupId, g)
+      }
+      g.push(e)
+    }
     const out: Entry[] = []
     const placed = new Set<string>()
     for (const e of list) {
       if (!e.groupId) out.push(e)
       else if (!placed.has(e.groupId)) {
         placed.add(e.groupId)
-        out.push(...list.filter((m) => m.groupId === e.groupId))
+        out.push(...byGroup.get(e.groupId)!)
       }
     }
     return out
@@ -376,17 +408,32 @@ export function normalize(ws: Workspace): Workspace {
     ? ws.activeEntryId
     : undefined
 
+  const prevSplits = ws.splits ?? []
+  const sameSplits =
+    splits.length === prevSplits.length &&
+    splits.every((s, i) => s.id === prevSplits[i].id && sameNode(s.layout, prevSplits[i].layout))
   const same =
     entries.length === ws.entries.length &&
     entries.every((e, i) => e === ws.entries[i]) &&
     groups.length === ws.groups.length &&
     activeEntryId === ws.activeEntryId &&
-    JSON.stringify(splits) === JSON.stringify(ws.splits ?? [])
+    sameSplits
   if (same) return ws
   const next: Workspace = { ...ws, entries, groups, activeEntryId }
   if (splits.length) next.splits = splits
   else delete next.splits
   return next
+}
+
+function sameNode(a: SplitNode, b: SplitNode): boolean {
+  if ('entryId' in a) return 'entryId' in b && a.entryId === b.entryId && a.size === b.size
+  if ('entryId' in b) return false
+  return (
+    a.direction === b.direction &&
+    a.size === b.size &&
+    a.children.length === b.children.length &&
+    a.children.every((c, i) => sameNode(c, b.children[i]))
+  )
 }
 
 // A workspace's splits with their panes' entries still in it, each entry
@@ -396,7 +443,12 @@ function cleanSplits(ws: Workspace, entries: Entry[]): Split[] {
   const claimed = new Set<string>()
   const out: Split[] = []
   for (const split of ws.splits ?? []) {
-    const layout = tidy(split.layout, (id) => present.has(id) && !claimed.has(id))
+    const seen = new Set<string>()
+    const layout = tidy(split.layout, (id) => {
+      if (!present.has(id) || claimed.has(id) || seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
     if (!layout) continue
     const ids = leaves(layout)
     if (ids.length < 2 || ids.length > MAX_SPLIT) continue
@@ -411,7 +463,10 @@ function cleanSplits(ws: Workspace, entries: Entry[]): Split[] {
 function gatherSplits(entries: Entry[], splits: Split[]): Entry[] {
   if (!splits.length) return entries
   const splitOf = new Map<string, string[]>()
-  for (const s of splits) for (const id of leaves(s.layout)) splitOf.set(id, leaves(s.layout))
+  for (const s of splits) {
+    const ids = leaves(s.layout)
+    for (const id of ids) splitOf.set(id, ids)
+  }
   const byId = new Map(entries.map((e) => [e.id, e]))
   const out: Entry[] = []
   const placed = new Set<string>()
@@ -423,7 +478,9 @@ function gatherSplits(entries: Entry[], splits: Split[]): Entry[] {
       continue
     }
     for (const id of members) {
-      const m = byId.get(id)!
+      if (placed.has(id)) continue
+      const m = byId.get(id)
+      if (!m) continue
       placed.add(id)
       const same = m.pinned === e.pinned && m.groupId === e.groupId
       out.push(same ? m : { ...m, pinned: e.pinned, groupId: e.groupId })
@@ -464,8 +521,8 @@ export function createSplit(ws: Workspace, entryIds: string[], layout: SplitLayo
   const asked = [...new Set(entryIds)].filter((id) => present.has(id))
   if (!asked.length) return [ws, undefined]
   const joined = (ws.splits ?? []).filter((s) => leaves(s.layout).some((id) => asked.includes(id)))
-  const base = joined.length === 1 ? leaves(joined[0].layout) : []
-  const ids = [...base, ...asked.filter((id) => !base.includes(id))].slice(0, MAX_SPLIT)
+  const base = joined.flatMap((s) => leaves(s.layout))
+  const ids = [...new Set([...base, ...asked])].slice(0, MAX_SPLIT)
   if (ids.length < 2) return [ws, undefined]
   const id = joined.length === 1 ? joined[0].id : newId()
   // First, so its tabs leave any other split (see cleanSplits).
@@ -516,7 +573,12 @@ export function setSplitLayout(ws: Workspace, splitId: string, layout: SplitLayo
   const ids = leaves(split.layout)
   if (typeof layout === 'string') return replaceSplit(ws, { ...split, layout: layoutTree(ids, layout) })
   const next = tidy(layout)
-  const same = next && leaves(next).length === ids.length && leaves(next).every((id) => ids.includes(id))
+  const nextIds = next ? leaves(next) : []
+  const same =
+    next &&
+    nextIds.length === ids.length &&
+    new Set(nextIds).size === ids.length &&
+    nextIds.every((id) => ids.includes(id))
   return same ? replaceSplit(ws, { ...split, layout: next }) : ws
 }
 
@@ -633,7 +695,11 @@ export function sendToWorkspace(model: Model, entryId: string, workspaceId: stri
 // Moves workspace `id` to just before `beforeId`, or to the end.
 export function placeWorkspace(model: Model, id: string, beforeId?: string): Model {
   if (id === beforeId) return model
-  const rest = model.workspaces.filter((w) => w.id !== id)
+  const ws = model.workspaces.find((w) => w.id === id)
+  if (!ws) return model
+  const rest = ws.blank
+    ? model.workspaces.filter((w) => w.id !== id)
+    : model.workspaces.filter((w) => !w.blank && w.id !== id)
   const at = beforeId ? rest.findIndex((w) => w.id === beforeId) : -1
   return moveWorkspace(model, id, at < 0 ? rest.length : at)
 }
@@ -656,7 +722,7 @@ export function samePage(a: string, b: string): boolean {
 }
 
 // A page an entry can be pinned to: not a New Tab page, which isn't one.
-const pinnable = (url: string): boolean => !!url && !/^chrome:\/\/(newtab|new-tab-page)\/?$/.test(url)
+export const pinnable = (url: string): boolean => !!url && !/^chrome:\/\/(newtab|new-tab-page)\/?$/.test(url)
 
 // Pins and Essentials remember the page they were pinned on (its first
 // one that's a real page); other tabs remember none.

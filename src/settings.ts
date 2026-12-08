@@ -12,6 +12,7 @@ import { returnToPage, takeKeyboard } from './keyboard'
 import { svg } from './svg'
 
 const OPEN = 'grove-settings-open'
+const CLOSE = 'grove-settings-close'
 
 // Opens the settings, or closes them if open. From the keyboard (Ctrl+,),
 // they take the keyboard, and give it back to the page when they close.
@@ -19,22 +20,31 @@ export function openSettings(keyboard = false): void {
   window.dispatchEvent(new CustomEvent(OPEN, { detail: keyboard }))
 }
 
+export function closeSettings(back = true): void {
+  window.dispatchEvent(new CustomEvent(CLOSE, { detail: back }))
+}
+
 export function showSettings(main: () => HTMLElement | null): void {
   let view: SettingsView | undefined
   let latest: WindowState | undefined
+  window.addEventListener(CLOSE, (e) => {
+    if (!view) return
+    view.close((e as CustomEvent<boolean>).detail !== false)
+  })
   window.addEventListener(OPEN, (e) => {
     if (view) return view.close()
     const host = main()
     if (!host || !latest) return
     const keyboard = (e as CustomEvent<boolean>).detail === true
-    view = new SettingsView(() => {
+    view = new SettingsView((back) => {
       view = undefined
-      if (keyboard) returnToPage()
+      if (keyboard && back) returnToPage()
     })
     host.append(view.node)
     view.update(latest)
     const opened = view
     if (keyboard) takeKeyboard(() => opened.node.querySelector<HTMLElement>('.grove-settings-close')?.focus())
+    else opened.node.querySelector<HTMLElement>('.grove-settings-close')?.focus()
   })
   subscribe((s) => {
     latest = s
@@ -45,10 +55,12 @@ export function showSettings(main: () => HTMLElement | null): void {
 class SettingsView {
   readonly node = el('div', 'grove-settings-backdrop')
   private readonly card = el('div', 'grove-settings')
-  private readonly onClose: () => void
+  private readonly onClose: (back: boolean) => void
   private state?: WindowState
   private showCode = false
   private copied = false
+  private copyTimer?: ReturnType<typeof setTimeout>
+  private readonly onWindowKey: (e: KeyboardEvent) => void
   private readonly timer: ReturnType<typeof setInterval>
 
   // Sync, on.
@@ -92,22 +104,35 @@ class SettingsView {
   private readonly tabNumbers = toggle()
   private readonly unloadAfter = select(UNLOAD_CHOICES.map((m) => [String(m), m ? duration(m) : 'Never']))
 
-  constructor(onClose: () => void) {
+  constructor(onClose: (back: boolean) => void) {
     this.onClose = onClose
+    this.card.setAttribute('role', 'dialog')
+    this.card.setAttribute('aria-modal', 'true')
+    this.card.setAttribute('aria-labelledby', 'grove-settings-title')
+    this.card.tabIndex = -1
     this.node.append(this.card)
     this.node.addEventListener('mousedown', (e) => {
       if (e.target === this.node) this.close()
     })
-    this.node.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') this.close()
-    })
+    this.onWindowKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        this.close()
+      }
+    }
+    window.addEventListener('keydown', this.onWindowKey, true)
 
     const head = el('div', 'grove-settings-head')
+    const title = el('span', 'grove-settings-title', 'Settings')
+    title.id = 'grove-settings-title'
     const close = el('button', 'grove-settings-close')
+    close.type = 'button'
     close.title = 'Close'
+    close.setAttribute('aria-label', 'Close')
     close.append(svg(closeSvg))
     close.addEventListener('click', () => this.close())
-    head.append(el('span', 'grove-settings-title', 'Settings'), close)
+    head.append(title, close)
 
     // ---- Sync ----
     const sync = section('Sync')
@@ -135,6 +160,8 @@ class SettingsView {
       el('span', 'grove-settings-hint', 'Paste it into Grove’s settings on another device to sync it with this one. Keep it private: it opens everything Grove syncs.'),
       this.code
     )
+    this.showButton.type = 'button'
+    this.copyButton.type = 'button'
     this.showButton.addEventListener('click', () => {
       this.showCode = !this.showCode
       this.paint()
@@ -142,16 +169,21 @@ class SettingsView {
     this.copyButton.addEventListener('click', () => {
       const code = this.state?.sync.code
       if (!code) return
-      void navigator.clipboard.writeText(code).then(() => {
-        this.copied = true
-        this.paint()
-        setTimeout(() => {
-          this.copied = false
+      void navigator.clipboard
+        .writeText(code)
+        .then(() => {
+          this.copied = true
           this.paint()
-        }, 1500)
-      })
+          clearTimeout(this.copyTimer)
+          this.copyTimer = setTimeout(() => {
+            this.copied = false
+            this.paint()
+          }, 1500)
+        })
+        .catch(() => {})
     })
     const off = el('button', 'grove-settings-button danger', 'Turn off sync')
+    off.type = 'button'
     off.addEventListener('click', () => {
       this.showCode = false
       send({ type: 'syncOff' })
@@ -169,6 +201,7 @@ class SettingsView {
     join.append(this.joinInput, this.joinButton)
     join.addEventListener('submit', (e) => {
       e.preventDefault()
+      if (this.state?.sync.busy) return
       const code = this.joinInput.value.trim()
       if (code) send({ type: 'syncJoin', code })
     })
@@ -177,6 +210,7 @@ class SettingsView {
     const ownServer = el('div', 'grove-settings-inline')
     ownServer.append(this.serverInput)
     const startSync = () => {
+      if (this.state?.sync.busy) return
       const invite = this.inviteInput.value.trim()
       const server = this.serverInput.value.trim()
       if (invite || server) send({ type: 'syncSetup', server: server || undefined, invite: invite || undefined })
@@ -186,7 +220,10 @@ class SettingsView {
       startSync()
     })
     this.serverInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') startSync()
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault()
+        startSync()
+      }
     })
     this.offPart.append(
       intro,
@@ -221,11 +258,13 @@ class SettingsView {
     )
     this.aiOff.addEventListener('submit', (e) => {
       e.preventDefault()
+      if (this.state?.workersAi.busy) return
       const accountId = this.aiAccountInput.value.trim()
       const token = this.aiTokenInput.value.trim()
       if (accountId && token) send({ type: 'setWorkersAi', accountId, token })
     })
     const remove = el('button', 'grove-settings-button danger', 'Remove key')
+    remove.type = 'button'
     remove.addEventListener('click', () => send({ type: 'clearWorkersAi' }))
     const removeRow = el('div', 'grove-settings-row end')
     removeRow.append(remove)
@@ -293,6 +332,7 @@ class SettingsView {
     const updateLabel = el('div', 'grove-settings-text')
     updateLabel.append(el('span', 'grove-settings-label', 'Updates'), this.updateText)
     updateRow.append(updateLabel, this.updateButton)
+    this.updateButton.type = 'button'
     this.updateButton.addEventListener('click', () => {
       const u = this.state?.about.update
       if (u?.state === 'available' || u?.state === 'error') send({ type: 'installUpdate' })
@@ -306,10 +346,12 @@ class SettingsView {
     this.timer = setInterval(() => this.paint(), 20_000)
   }
 
-  close(): void {
+  close(back = true): void {
     clearInterval(this.timer)
+    clearTimeout(this.copyTimer)
+    window.removeEventListener('keydown', this.onWindowKey, true)
     this.node.remove()
-    this.onClose()
+    this.onClose(back)
   }
 
   update(s: WindowState): void {
@@ -380,7 +422,11 @@ class SettingsView {
     const ai = s.workersAi
     this.aiOff.hidden = !!ai.accountId
     this.aiOn.hidden = !ai.accountId
-    this.aiAccount.textContent = ai.accountId ? `${ai.accountId.slice(0, 6)}…${ai.accountId.slice(-4)}` : ''
+    this.aiAccount.textContent = ai.accountId
+      ? ai.accountId.length > 12
+        ? `${ai.accountId.slice(0, 6)}…${ai.accountId.slice(-4)}`
+        : ai.accountId
+      : ''
     this.aiSave.disabled = !!ai.busy
     this.aiSave.textContent = ai.busy ? 'Checking…' : 'Save'
     this.aiError.textContent = ai.error ?? ''
@@ -474,7 +520,7 @@ function select(options: [value: string, label: string][]): HTMLSelectElement {
 }
 
 function selectRow(label: string, hint: string, s: HTMLSelectElement, change: (value: string) => void): HTMLElement {
-  const r = el('div', 'grove-settings-row')
+  const r = el('label', 'grove-settings-row')
   const text = el('div', 'grove-settings-text')
   text.append(el('span', 'grove-settings-label', label), el('span', 'grove-settings-hint', hint))
   s.addEventListener('change', () => change(s.value))

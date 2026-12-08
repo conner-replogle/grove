@@ -158,6 +158,53 @@ describe('StoreExtensions', () => {
     expect(existsSync(join(profile, 'External Extensions', `${v1.id}.json`))).toBe(false)
     expect(ext.status(v1.id).state).toBe('removed')
   })
+
+  it('rejects invalid extension IDs and rolls back when load fails', async () => {
+    const profile = mkdtempSync(join(tmpdir(), 'grove-ext-fail-'))
+    const v1 = makeCrx({ manifest_version: 3, name: 'FailExt', version: '1.0' })
+    const ext = new StoreExtensions({
+      profile,
+      chromeVersion: () => '155.0.0.0',
+      load: async () => {
+        throw new Error('load rejected')
+      },
+      unload: async () => {},
+      warnings: async () => [],
+      installedElsewhere: async () => false,
+      onChange: () => {},
+      fetch: (async () => new Response(v1.crx)) as unknown as typeof fetch
+    })
+    // Invalid IDs are safely rejected without touching disk.
+    await ext.inspect('../escape')
+    expect(ext.status('../escape').state).toBe('available')
+    await ext.inspect(v1.id)
+    await ext.install(v1.id)
+    expect(ext.status(v1.id).state).toBe('error')
+    expect(existsSync(join(profile, 'External Extensions', `${v1.id}.json`))).toBe(false)
+    expect(existsSync(join(profile, 'Grove Extensions', `${v1.id}.crx`))).toBe(false)
+  })
+
+  it('blocks zip path traversal when unpacking a CRX', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const der = publicKey.export({ type: 'spki', format: 'der' })
+    const id = extensionIdOf(der)
+    const crxId = Buffer.from(
+      id.split('').map((c, i, a) => (i % 2 ? -1 : ((c.charCodeAt(0) - 97) << 4) | (a[i + 1].charCodeAt(0) - 97))).filter((b) => b >= 0)
+    )
+    const signedData = field(1, crxId)
+    const body = zip({ 'manifest.json': JSON.stringify({ manifest_version: 3, name: 'Evil', version: '1.0' }), '../pwn.txt': 'bad' })
+    const size = Buffer.alloc(4)
+    size.writeUInt32LE(signedData.length)
+    const signature = sign('sha256', Buffer.concat([Buffer.from('CRX3 SignedData\0'), size, signedData, body]), privateKey)
+    const header = Buffer.concat([field(2, Buffer.concat([field(1, der), field(2, signature)])), field(10000, signedData)])
+    const head = Buffer.alloc(12)
+    head.write('Cr24', 0, 'latin1')
+    head.writeUInt32LE(3, 4)
+    head.writeUInt32LE(header.length, 8)
+    const read = readCrx(Buffer.concat([head, header, body]))
+    const dir = join(mkdtempSync(join(tmpdir(), 'grove-zip-')), 'ext')
+    expect(() => unpackCrx(read, dir)).toThrow(/path/i)
+  })
 })
 
 describe('Widevine', () => {

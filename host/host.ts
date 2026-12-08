@@ -187,9 +187,14 @@ export class GroveHost {
   private readonly shownAt = new Map<number, number>()
   private readonly audible = new Set<number>()
   readonly history = new HistoryIndex()
-  // Workspaces Organize is sorting now, and why the last try failed.
+  // Workspaces Organize is sorting now, and why the last try failed (per workspace).
   private readonly organizing = new Set<string>()
-  private organizeError?: string
+  private readonly organizeErrors = new Map<string, string>()
+  private idleTimer?: ReturnType<typeof setInterval>
+  private unloadingIdle = false
+  // Serializes concurrent activations/agent tab opens for the same entry.
+  private readonly pendingTabs = new Map<string, Promise<void>>()
+  private readonly windowGen = new Map<number, number>()
   // The URL each entry had when Organize last saw it: on its own, it only
   // runs once a tab has turned up since. For this launch only.
   private readonly organized = new Map<string, string>()
@@ -259,6 +264,18 @@ export class GroveHost {
     this.model = M.keepPins(M.withoutBlank(store.load()))
   }
 
+  // What a failed call that Grove carries on from (a tab closed meanwhile,
+  // say) gives instead, said in the log: when the model and Chrome
+  // disagree, these are the first place to look.
+  private quiet(what: string): (e: unknown) => void
+  private quiet<T>(what: string, fallback: T): (e: unknown) => T
+  private quiet<T>(what: string, fallback?: T): (e: unknown) => T | undefined {
+    return (e) => {
+      this.log(`${what} failed:`, e instanceof Error ? e.message : e)
+      return fallback
+    }
+  }
+
   // ---- Start-up ----
 
   async attach(bridge: Bridge): Promise<void> {
@@ -273,6 +290,9 @@ export class GroveHost {
         this.makeBlank(w.id)
         for (const tab of w.tabs) {
           this.tabWindow.set(tab.id, w.id)
+          if (tab.status === 'complete') this.painted.add(tab.id)
+          else if (tab.status === 'loading') this.startLoading(tab.id)
+          if (tab.audible) this.audible.add(tab.id)
           this.adoptTab(tab)
         }
         continue
@@ -283,6 +303,8 @@ export class GroveHost {
       for (const tab of w.tabs) {
         this.tabWindow.set(tab.id, w.id)
         if (tab.status === 'complete') this.painted.add(tab.id)
+        else if (tab.status === 'loading') this.startLoading(tab.id)
+        if (tab.audible) this.audible.add(tab.id)
         // The new-tab page Chrome opens at start-up gives way to the
         // workspace's own tabs, unless the workspace is empty.
         if (isNewTabPage(tab.url) && ws.entries.length) stray.push(tab.id)
@@ -290,7 +312,7 @@ export class GroveHost {
       }
       this.startup.set(w.id, stray)
     }
-    this.downloads = await bridge.call<DownloadView[]>('downloads').catch(() => [])
+    this.downloads = await bridge.call<DownloadView[]>('downloads').catch(this.quiet('downloads', []))
     void bridge
       .call<HistoryItem[]>('history')
       .then((items) => {
@@ -298,11 +320,68 @@ export class GroveHost {
         this.log(`history: ${this.history.size} pages`)
       })
       .catch((e: unknown) => this.log('history', e))
-    setInterval(() => void this.unloadIdle(), 60_000)
+    clearInterval(this.idleTimer)
+    this.idleTimer = setInterval(() => void this.unloadIdle().catch(this.quiet('unloadIdle')), 60_000)
     this.queueOrder()
     this.pushAll()
     // Windows whose UI said hello before the bridge was up.
-    for (const id of this.uiReady) void this.finishStartup(id)
+    for (const id of this.uiReady) void this.finishStartup(id).catch(this.quiet('finishStartup'))
+  }
+
+  // Makes the host's picture of Chrome's tabs and windows Chrome's again,
+  // after the bridge's worker started over (Chrome stops idle workers):
+  // events from while it was down are lost. A tab gone meanwhile is taken
+  // as if its window closed (its entry stays, unloaded): a missed close
+  // never closes an entry.
+  async resync(): Promise<void> {
+    if (!this.bridge) return
+    const windows = await this.bridge.call<{ id: number; incognito?: boolean; tabs: BridgeTab[] }[]>('snapshot')
+    const live = new Map<number, BridgeTab>()
+    for (const w of windows) for (const t of w.tabs) live.set(t.id, t)
+    const fixes: string[] = []
+    const liveWindows = new Set(windows.map((w) => w.id))
+    for (const tabId of [...this.tabWindow.keys()]) {
+      if (live.has(tabId)) continue
+      this.onTabRemoved(tabId, true)
+      fixes.push(`tab ${tabId} gone`)
+    }
+    for (const id of new Set([...this.windows.keys(), ...this.incognito])) {
+      if (liveWindows.has(id)) continue
+      this.onBridgeEvent({ type: 'windowRemoved', windowId: id })
+      fixes.push(`window ${id} gone`)
+    }
+    for (const w of windows) {
+      if (!this.windows.has(w.id) && !this.incognito.has(w.id)) {
+        this.onBridgeEvent({ type: 'windowCreated', windowId: w.id, incognito: w.incognito })
+        fixes.push(`window ${w.id} new`)
+      }
+      for (const t of w.tabs) {
+        if (!this.tabWindow.has(t.id)) {
+          if (t.status === 'complete') this.painted.add(t.id)
+          else if (t.status === 'loading') this.startLoading(t.id)
+          this.onTabCreated(t)
+          fixes.push(`tab ${t.id} new`)
+          continue
+        }
+        if (this.tabWindow.get(t.id) !== t.windowId) {
+          this.tabWindow.set(t.id, t.windowId)
+          fixes.push(`tab ${t.id} moved`)
+        }
+        const entryId = this.entryOf.get(t.id)
+        const e = entryId ? this.entry(entryId) : undefined
+        const statusChanged = (t.status === 'loading') !== this.loading.has(t.id) || (t.status === 'complete' && !this.painted.has(t.id))
+        const audibleChanged = !!t.audible !== this.audible.has(t.id)
+        const favChanged = !!(t.favIconUrl && e && t.favIconUrl !== e.favicon)
+        if ((e && (e.url !== t.url || e.title !== t.title)) || statusChanged || audibleChanged || favChanged) {
+          this.onTabUpdated(t)
+        }
+        const b = this.windows.get(t.windowId)
+        if (t.active && b && entryId && b.activeEntryId !== entryId) this.onTabActivated(t.id, t.windowId)
+      }
+    }
+    if (fixes.length) this.log(`resync: ${fixes.join(', ')}`)
+    this.queueOrder()
+    this.pushAll()
   }
 
   // Opens a start-up window's workspace. Deferred until the window's UI is
@@ -361,6 +440,11 @@ export class GroveHost {
       case 'windowRemoved': {
         const ws = this.blankOf(e.windowId)
         this.windows.delete(e.windowId)
+        this.startup.delete(e.windowId)
+        this.uiReady.delete(e.windowId)
+        this.siteInfos.delete(e.windowId)
+        this.windowGen.delete(e.windowId)
+        if (this.splitNext?.windowId === e.windowId) this.splitNext = undefined
         this.freshWindows.delete(e.windowId)
         this.closingWindows.delete(e.windowId)
         this.incognito.delete(e.windowId)
@@ -372,6 +456,18 @@ export class GroveHost {
         return this.queuePush()
       }
       case 'permissionRequest':
+        // Local network access is blocked by Chrome until a site is allowed
+        // (launcher, prepareProfile), so pages can't tell a site the person
+        // blocked from one never asked, and ask again: answer from what
+        // they said.
+        if (
+          e.kinds.length > 0 &&
+          !this.isIncognitoTab(e.tabId) &&
+          e.kinds.every((k) => keptByHost(k) && this.sitePermissions?.settingOf(e.origin, k) === 'denied')
+        ) {
+          void this.bridge?.call('answerPermission', { id: e.id, decision: 'block' }).catch(this.quiet('answerPermission'))
+          return
+        }
         this.permissions.push({ id: e.id, tabId: e.tabId, origin: e.origin, topOrigin: e.topOrigin, kinds: e.kinds })
         return this.queuePush()
       case 'download': {
@@ -386,7 +482,7 @@ export class GroveHost {
         this.downloads = this.downloads.filter((d) => d.id !== e.id)
         return this.queuePush()
       case 'idle':
-        if (e.state !== 'active' && this.autoOrganize) void this.organizeAll()
+        if (e.state !== 'active' && this.autoOrganize) void this.organizeAll().catch(this.quiet('organizeAll'))
         return
       case 'key':
         // (A window Grove doesn't show, such as a popup, has no UI.)
@@ -426,14 +522,20 @@ export class GroveHost {
     this.queuePush()
     void (async () => {
       // Kinds the host keeps are in place before the page's call goes on.
-      if (decision !== 'dismiss') {
+      // Never persist a private window's origins to disk.
+      if (decision !== 'dismiss' && !this.isIncognitoTab(answered.tabId)) {
         const setting = decision === 'allow' ? 'granted' : 'denied'
         for (const kind of answered.kinds.filter(keptByHost)) {
           await this.sitePermissions?.set(answered.origin, kind, setting).catch((e: unknown) => this.log('permission', e))
         }
       }
-      for (const p of covered) await this.bridge?.call('answerPermission', { id: p.id, decision }).catch(() => {})
+      for (const p of covered) await this.bridge?.call('answerPermission', { id: p.id, decision }).catch(this.quiet('answerPermission'))
     })()
+  }
+
+  private isIncognitoTab(tabId: number): boolean {
+    const windowId = this.tabWindow.get(tabId)
+    return windowId !== undefined && this.incognito.has(windowId)
   }
 
   // Drops a tab's requests that no longer apply: the tab closed, or left
@@ -486,7 +588,9 @@ export class GroveHost {
       // An entry of a workspace this window doesn't show goes back to
       // sleep (after a moment: closing a tab Chrome is still making
       // crashes Webium).
-      else if (!this.shows(b, unloadedEntry)) setTimeout(() => void this.settle(unloadedEntry, true), 1000)
+      else if (!this.shows(b, unloadedEntry)) {
+        setTimeout(() => void this.settle(unloadedEntry, true).catch(this.quiet('settle')), 1000)
+      }
       this.queuePush()
       return
     }
@@ -516,10 +620,19 @@ export class GroveHost {
       // search. Then close the new tab: closing it while Chrome is still
       // making it crashes Webium.
       const back = this.bindWindow(tab.windowId).activeEntryId
-      const backTab = back ? this.tabOf.get(back) : undefined
-      const reactivated = backTab !== undefined ? this.bridge!.call('activate', backTab).catch(() => {}) : Promise.resolve()
+      const rawBackTab = back ? this.tabOf.get(back) : undefined
+      const backTab =
+        rawBackTab !== undefined && this.tabWindow.get(rawBackTab) === tab.windowId
+          ? rawBackTab
+          : [...this.placeholders].find((t) => this.tabWindow.get(t) === tab.windowId && t !== tab.id)
+      const reactivated =
+        backTab !== undefined ? this.bridge!.call('activate', backTab).catch(this.quiet('activate')) : Promise.resolve()
       void reactivated.then(() => this.ui.openNewTabSearch(tab.windowId))
-      setTimeout(() => void this.closeTabs([tab.id]), 500)
+      setTimeout(() => {
+        if (this.tabWindow.get(tab.id) === tab.windowId && this.tabsIn(tab.windowId).length > 1) {
+          void this.closeTabs([tab.id]).catch(this.quiet('closeTabs'))
+        }
+      }, 500)
       return
     }
     // A tab the user or a page opened: a new entry in that window's workspace,
@@ -527,12 +640,11 @@ export class GroveHost {
     const entry = this.adoptTab(tab)
     if (tab.openerTabId === undefined && this.autoOrganize) this.freshTabs.add(entry.id)
     const b = this.bindWindow(tab.windowId)
-    if (tab.active) this.setActive(tab.windowId, b, entry.id)
     const next = this.splitNext
     if (next?.windowId === tab.windowId && Date.now() - next.at < 10_000) {
       this.splitNext = undefined
       this.editWorkspace(b, (ws) => M.createSplit(ws, [next.entryId, entry.id], 'vsep')[0])
-      void this.showSplits()
+      void this.showSplits(tab.windowId).catch(this.quiet('showSplits'))
     }
     if (tab.active && isNewTabPage(tab.url)) this.ui.focusUrlBar(tab.windowId)
     this.queuePush()
@@ -574,40 +686,81 @@ export class GroveHost {
     // (and the window moves on to the tab it was split with, if any). A
     // pinned tab or an Essential closed that way is only unloaded.
     if (!windowClosing) {
+      const b = windowId !== undefined ? this.windows.get(windowId) : undefined
+      const wasActive = b?.activeEntryId === entryId
       const siblings = this.splitMembers(entryId)
       if (!this.keptOnClose(entryId)) this.closeEntries([entryId])
       else this.backToPin(entryId)
-      if (windowId !== undefined) void this.afterLoss(windowId, { prefer: siblings, lost: [entryId] })
+      const emptyBlank = windowId !== undefined && this.blankOf(windowId)?.entries.length === 0
+      if (windowId !== undefined && (wasActive || emptyBlank)) {
+        void this.afterLoss(windowId, { prefer: siblings, lost: [entryId] }).catch(this.quiet('afterLoss'))
+      }
     }
     this.queuePush()
   }
 
   private onTabUpdated(tab: BridgeTab): void {
+    let viewChanged = false
+    const wasAudible = this.audible.has(tab.id)
     if (tab.audible) this.audible.add(tab.id)
     else this.audible.delete(tab.id)
+    if (wasAudible !== this.audible.has(tab.id)) viewChanged = true
+
+    const wasLoading = this.loading.has(tab.id)
     // A page that has just finished loading gets its language looked at.
-    if (tab.status === 'complete' && this.loading.has(tab.id)) void this.translation?.loaded(tab.id)
+    if (tab.status === 'complete' && wasLoading) {
+      void this.translation?.loaded(tab.id).catch(this.quiet('translateLoaded'))
+    }
     if (tab.status === 'loading') this.startLoading(tab.id)
     else this.stopLoading(tab.id)
+    if (wasLoading !== this.loading.has(tab.id)) viewChanged = true
+
     // Chrome's own pages run no content scripts to say they painted.
-    if (tab.status === 'complete') this.painted.add(tab.id)
+    if (tab.status === 'complete' && !this.painted.has(tab.id)) {
+      this.painted.add(tab.id)
+      viewChanged = true
+    }
     if (tab.url) this.dropPermissions(tab.id, tab.url)
     const entryId = this.entryOf.get(tab.id)
-    if (!entryId) return this.queuePush()
-    this.update((m) =>
-      M.editEntry(m, entryId, (e) => ({
-        ...e,
-        url: tab.url || e.url,
-        title: tab.title || e.title,
-        favicon: tab.favIconUrl || e.favicon
-      }))
-    )
+    if (!entryId) {
+      if (viewChanged) this.queuePush()
+      return
+    }
+    const prev = this.entry(entryId)
+    if (prev) {
+      const url = tab.url || prev.url
+      const title = tab.title || prev.title
+      const sameOrigin = originOf(url) === originOf(prev.url)
+      const favicon = tab.favIconUrl || (sameOrigin ? prev.favicon : undefined)
+      // Backfill a pin's title/favicon once the pinned page itself finishes loading.
+      let pin = prev.pin
+      if (pin && M.samePage(url, pin.url)) {
+        const nextPinTitle = !pin.title || pin.title === pin.url ? title : pin.title
+        const nextPinFavicon = pin.favicon || favicon
+        if (nextPinTitle !== pin.title || nextPinFavicon !== pin.favicon) {
+          pin = { url: pin.url, title: nextPinTitle, ...(nextPinFavicon ? { favicon: nextPinFavicon } : {}) }
+        }
+      }
+      if (url !== prev.url || title !== prev.title || favicon !== prev.favicon || pin !== prev.pin) {
+        this.update((m) =>
+          M.editEntry(m, entryId, (e) => ({
+            ...e,
+            url,
+            title,
+            favicon,
+            ...(pin ? { pin } : {})
+          }))
+        )
+        viewChanged = false
+      }
+    }
+    if (viewChanged) this.queuePush()
     // A page opened in a new tab has loaded: give its title a moment to
     // settle, then file it.
     if (tab.status === 'complete' && sendableUrl(tab.url) && this.freshTabs.delete(entryId)) {
       setTimeout(() => {
         const ws = M.workspaceOfEntry(this.model, entryId)
-        if (ws) void this.organize(ws.id, { entryId })
+        if (ws) void this.organize(ws.id, { entryId }).catch(this.quiet('organize'))
       }, 1500)
     }
   }
@@ -619,11 +772,14 @@ export class GroveHost {
       void this.bridge
         ?.call<BridgeTab | null>('get', tabId)
         .then((tab) => {
-          if (!tab) this.stopLoading(tabId)
-          else if (tab.status !== 'loading') this.onTabUpdated(tab)
-          this.queuePush()
+          if (!tab) {
+            this.stopLoading(tabId)
+            this.queuePush()
+          } else if (tab.status !== 'loading') {
+            this.onTabUpdated(tab)
+          }
         })
-        .catch(() => {})
+        .catch(this.quiet('get'))
     }, 5000)
     this.loadingChecks.set(tabId, check)
   }
@@ -639,10 +795,11 @@ export class GroveHost {
     const b = this.windows.get(windowId)
     if (!entryId || !b) return
     if (!this.shows(b, entryId)) {
-      // An agent's page came forward on its own (a page's window.focus()).
-      if (M.workspaceOfEntry(this.model, entryId)?.agent) this.reshow(windowId)
+      // A hidden workspace's page came forward on its own (e.g. window.focus()).
+      this.reshow(windowId)
       return
     }
+    if (b.activeEntryId === entryId) return
     this.setActive(windowId, b, entryId)
     this.queuePush()
   }
@@ -691,18 +848,19 @@ export class GroveHost {
         return this.organize(b.workspaceId, 'button')
       case 'newTab':
         return this.newTab(windowId)
-      case 'setPinned':
-        if (!M.findEntry(this.model, c.entryId)?.workspace) return this.moveEntry(windowId, c.entryId, { section: 'pinned' })
+      case 'setPinned': {
+        const found = M.findEntry(this.model, c.entryId)
+        if (!found) return
+        if (!found.workspace) return this.moveEntry(windowId, c.entryId, { section: c.pinned ? 'pinned' : 'tabs' })
         // A split's tabs are pinned and unpinned together.
-        return this.editWorkspace(b, (ws) =>
-          M.splitMembers(ws, c.entryId).reduce((w, id) => M.setPinned(w, id, c.pinned), ws)
-        )
+        return this.editWorkspace(b, (ws) => M.setPinned(ws, c.entryId, c.pinned))
+      }
       case 'resetPin':
         return this.resetPin(windowId, c.entryId, !!c.separate)
       case 'replacePin':
         return this.update((m) =>
           M.editEntry(m, c.entryId, (e) =>
-            e.pin ? { ...e, pin: { url: e.url, title: e.title, ...(e.favicon ? { favicon: e.favicon } : {}) } } : e
+            e.pin && M.pinnable(e.url) ? { ...e, pin: { url: e.url, title: e.title, ...(e.favicon ? { favicon: e.favicon } : {}) } } : e
           )
         )
       case 'setEssential':
@@ -727,16 +885,19 @@ export class GroveHost {
       }
       case 'setFolderPinned':
         return this.editWorkspace(b, (ws) => M.setGroupPinned(ws, c.groupId, c.pinned))
-      case 'moveEntry':
-        // Dragged out of its split in the sidebar: it leaves the split.
+      case 'moveEntry': {
+        if (c.beforeId === c.entryId) return
+        // Dragged out of its split in the sidebar: it leaves the split atomically.
         this.update((m) => {
           const ws = M.workspaceOfEntry(m, c.entryId)
-          return ws ? M.withWorkspace(m, ws.id, (w) => M.unsplitEntry(w, c.entryId)) : m
+          const unsplit = ws ? M.withWorkspace(m, ws.id, (w) => M.unsplitEntry(w, c.entryId)) : m
+          return M.moveTo(unsplit, c.entryId, b.workspaceId, { section: c.section, beforeId: c.beforeId, groupId: c.groupId })
         })
-        return this.moveEntry(windowId, c.entryId, { section: c.section, beforeId: c.beforeId, groupId: c.groupId })
+        return this.settle(c.entryId)
+      }
       case 'split':
         this.editWorkspace(b, (ws) => M.createSplit(ws, c.entryIds, c.layout)[0])
-        return this.showSplits()
+        return this.showSplits(windowId)
       case 'splitBeside':
         this.editWorkspace(b, (ws) => M.splitBeside(ws, c.entryId, c.targetId, c.side))
         // The dropped tab is the one the user wants to look at.
@@ -753,12 +914,14 @@ export class GroveHost {
         return this.editWorkspace(b, (ws) => M.removeSplit(ws, c.splitId))
       case 'setSplitLayout':
         return this.editWorkspace(b, (ws) => M.setSplitLayout(ws, c.splitId, c.layout))
-      case 'moveToWorkspace':
+      case 'moveToWorkspace': {
+        if (!M.userWorkspaces(this.model).some((w) => w.id === c.workspaceId)) return
         // Out of a blank window: its page is put away first (Chrome keeps it
         // whole, for the workspace to reopen), as the window may close.
-        if (M.workspaceOfEntry(this.model, c.entryId)?.blank) await this.unloadByUser([c.entryId])
+        if (M.workspaceOfEntry(this.model, c.entryId)?.blank) await this.unload([c.entryId])
         this.update((m) => M.sendToWorkspace(m, c.entryId, c.workspaceId))
         return this.settle(c.entryId)
+      }
       case 'moveWorkspace':
         this.update((m) => M.placeWorkspace(m, c.workspaceId, c.beforeId))
         return
@@ -823,7 +986,7 @@ export class GroveHost {
       case 'download':
         return void (await this.bridge?.call('downloadAction', { id: c.id, action: c.action }).catch((e: unknown) => this.log('download', e)))
       case 'clearDownloads':
-        return void (await this.bridge?.call('clearDownloads').catch(() => {}))
+        return void (await this.bridge?.call('clearDownloads').catch(this.quiet('clearDownloads')))
       case 'claimKeyboard':
         return this.ui.click(windowId, c.x, c.y)
       case 'unzoomUi':
@@ -835,7 +998,7 @@ export class GroveHost {
         return this.open(windowId, c.url, c.newTab)
       case 'forgetUrl':
         this.history.remove([c.url])
-        return void (await this.bridge?.call('forgetUrl', c.url).catch(() => {}))
+        return void (await this.bridge?.call('forgetUrl', c.url).catch(this.quiet('forgetUrl')))
       case 'installUpdate':
         return this.updates?.install()
       case 'restartForUpdate':
@@ -907,7 +1070,7 @@ export class GroveHost {
     if (!found?.workspace || !bridge) return
     const at = x !== undefined && y !== undefined ? { left: x - 120, top: y - 16 } : {}
     if (at.left !== undefined && windowsHavePlaces()) {
-      const under = await bridge.call<number | null>('windowAt', { x, y, except: windowId }).catch(() => null)
+      const under = await bridge.call<number | null>('windowAt', { x, y, except: windowId }).catch(this.quiet('windowAt', null))
       // (Private tabs only go to private windows, and others never there.)
       if (under !== null && this.windows.has(under) && this.incognito.has(under) === this.incognito.has(windowId)) {
         return this.moveToWindow(entryId, under)
@@ -931,6 +1094,7 @@ export class GroveHost {
       if (created === undefined) this.requests.delete(requestId)
     }
     if (created === undefined) return
+    if (this.incognito.has(windowId)) this.incognito.add(created)
     const blankId = this.makeBlank(created)
     const left = this.windowsShowing(entryId, created)
     this.update((m) => M.moveTo(this.unsplit(m, entryId), entryId, blankId, { section: 'tabs' }))
@@ -951,7 +1115,7 @@ export class GroveHost {
     for (const w of left) this.windows.get(w)!.activeEntryId = undefined
     await this.activateIn(windowId, entryId)
     await this.moveOn(left, entryId)
-    await this.bridge?.call('focusWindow', windowId).catch(() => {})
+    await this.bridge?.call('focusWindow', windowId).catch(this.quiet('focusWindow'))
     this.pushAll()
   }
 
@@ -961,7 +1125,7 @@ export class GroveHost {
   // turns into one on the workspace.
   private async moveWindowTo(windowId: number, workspaceId: string): Promise<void> {
     const blank = this.blankOf(windowId)
-    if (!blank || !M.realWorkspaces(this.model).some((w) => w.id === workspaceId)) return
+    if (!blank || !M.userWorkspaces(this.model).some((w) => w.id === workspaceId)) return
     const b = this.windows.get(windowId)!
     const active = b.activeEntryId
     const ids = blank.entries.map((e) => e.id)
@@ -972,22 +1136,28 @@ export class GroveHost {
       b.workspaceId = workspaceId
       this.update((m) => ({ ...M.deleteWorkspace(m, blank.id), lastActiveWorkspaceId: workspaceId }))
       if (active) this.setActive(windowId, b, active)
-      return this.pushAll()
+      return this.queuePush()
     }
     // The other pages go over in the background; the one shown, last.
     for (const id of ids) {
       const t = this.tabOf.get(id)
       if (id === active || t === undefined || this.tabWindow.get(t) !== windowId) continue
       await this.keepWindowOpen(windowId, [t])
-      this.tabWindow.set(t, target)
-      await this.bridge!.call('move', { tabId: t, windowId: target, active: false }).catch((e: unknown) => this.log('move', e))
+      const ok = await this.bridge!
+        .call('move', { tabId: t, windowId: target, active: false })
+        .then(() => true)
+        .catch((e: unknown) => {
+          this.log('move', e)
+          return false
+        })
+      if (ok) this.tabWindow.set(t, target)
     }
     b.activeEntryId = undefined
     await this.switchWorkspace(target, workspaceId)
     if (active) await this.activateIn(target, active)
     await this.closeBlank(windowId)
-    await this.bridge!.call('focusWindow', target).catch(() => {})
-    this.pushAll()
+    await this.bridge!.call('focusWindow', target).catch(this.quiet('focusWindow'))
+    this.queuePush()
   }
 
   // The windows other than `except` that show an entry.
@@ -1024,6 +1194,7 @@ export class GroveHost {
           await this.bridge.call('setSiteSetting', { origin, name: c.name, setting: c.setting, incognito: this.incognito.has(windowId) })
           break
         case 'setKeptPermission':
+          if (this.incognito.has(windowId)) break
           await this.sitePermissions?.set(origin, c.kind, c.setting)
           break
         case 'toggleBookmark':
@@ -1056,7 +1227,7 @@ export class GroveHost {
     }
     const info = await this.bridge
       .call<{ settings: SiteInfo['settings']; bookmarked: boolean; reader: boolean; zoom: number }>('siteInfo', { origin, url, tabId, incognito: this.incognito.has(windowId) })
-      .catch(() => ({ settings: [], bookmarked: false, reader: false, zoom: 1 }))
+      .catch(this.quiet('siteInfo', ({ settings: [], bookmarked: false, reader: false, zoom: 1 })))
     this.siteInfos.set(windowId, {
       url,
       origin,
@@ -1095,18 +1266,33 @@ export class GroveHost {
   // Opens a URL bar suggestion of Grove's own: in the window's tab, or in a
   // new tab next to the others, as New Tab's search does.
   private async open(windowId: number, url: string, newTab: boolean): Promise<void> {
+    if (!this.bridge) return
     const b = this.bindWindow(windowId)
-    const tabId = b.activeEntryId ? this.tabOf.get(b.activeEntryId) : undefined
-    if (!newTab && tabId !== undefined && this.tabWindow.get(tabId) === windowId) {
-      await this.bridge!.call('navigate', { tabId, url })
-      return
+    if (!newTab && b.activeEntryId) {
+      let tabId = this.tabOf.get(b.activeEntryId)
+      if (tabId === undefined || this.tabWindow.get(tabId) !== windowId) {
+        await this.activateIn(windowId, b.activeEntryId)
+        tabId = this.tabOf.get(b.activeEntryId)
+      }
+      if (tabId !== undefined && this.tabWindow.get(tabId) === windowId) {
+        await this.bridge.call('navigate', { tabId, url })
+        return
+      }
     }
     let entry!: Entry
     this.update((m) => M.withWorkspace(m, b.workspaceId, (ws) => ([ws, entry] = M.addEntry(ws, { url, title: url }))[0]))
     this.setActive(windowId, b, entry.id)
+    const next = this.splitNext
+    let split = false
+    if (next?.windowId === windowId && Date.now() - next.at < 10_000) {
+      this.splitNext = undefined
+      this.editWorkspace(b, (ws) => M.createSplit(ws, [next.entryId, entry.id], 'vsep')[0])
+      split = true
+    }
     await this.createTab(windowId, url, entry.id)
+    if (split) await this.showSplits(windowId)
     await this.dropPlaceholders(windowId)
-    this.pushAll()
+    this.queuePush()
   }
 
   private editWorkspace(b: Binding, fn: (ws: Workspace) => Workspace): void {
@@ -1139,16 +1325,18 @@ export class GroveHost {
 
   // Windows on the workspace move to a neighbor first, which unloads it.
   private async deleteWorkspace(workspaceId: string): Promise<void> {
-    // (The Agents workspace isn't one of the user's to leave them with.)
-    const own = M.realWorkspaces(this.model).filter((w) => !w.agent)
-    if (this.blankWs(workspaceId) || (own.length <= 1 && own[0]?.id === workspaceId)) return
-    const next = M.neighborWorkspace(this.model, workspaceId, -1)
+    const ws = this.model.workspaces.find((w) => w.id === workspaceId)
+    if (!ws || ws.blank || ws.agent) return
+    const own = M.userWorkspaces(this.model)
+    if (own.length <= 1) return
+    const idx = own.findIndex((w) => w.id === workspaceId)
+    const next = own[(idx - 1 + own.length) % own.length].id
     for (const [windowId, b] of this.windows) {
       if (b.workspaceId === workspaceId) await this.switchWorkspace(windowId, next)
     }
     await this.unloadIfHidden(workspaceId)
     this.update((m) => M.deleteWorkspace(m, workspaceId))
-    this.pushAll()
+    this.queuePush()
   }
 
   // Shows an entry in a window: activates its tab here, moves the live page
@@ -1156,63 +1344,88 @@ export class GroveHost {
   async activateIn(windowId: number, entryId: string): Promise<void> {
     const b = this.bindWindow(windowId)
     if (!this.shows(b, entryId) || this.closingWindows.has(windowId)) return
-    this.activating.add(entryId)
+    const gen = (this.windowGen.get(windowId) ?? 0) + 1
+    this.windowGen.set(windowId, gen)
+    this.setActive(windowId, b, entryId)
+    this.queuePush()
+    const prev = this.pendingTabs.get(entryId)
+    const run = (async () => {
+      if (prev) await prev.catch(() => {})
+      if (this.closingWindows.has(windowId) || this.windowGen.get(windowId) !== gen) return
+      this.activating.add(entryId)
+      try {
+        await this.showIn(windowId, b, entryId, gen)
+      } finally {
+        this.activating.delete(entryId)
+        this.queueReclaim()
+      }
+    })()
+    this.pendingTabs.set(entryId, run)
     try {
-      await this.showIn(windowId, b, entryId)
+      await run
     } finally {
-      this.activating.delete(entryId)
-      this.queueReclaim()
+      if (this.pendingTabs.get(entryId) === run) this.pendingTabs.delete(entryId)
     }
   }
 
-  private async showIn(windowId: number, b: Binding, entryId: string): Promise<void> {
-    this.setActive(windowId, b, entryId)
-    this.pushAll()
-    const bridge = this.bridge!
+  private async showIn(windowId: number, b: Binding, entryId: string, gen: number): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) return
     const tabId = this.tabOf.get(entryId)
     if (tabId !== undefined) {
-      const from = this.tabWindow.get(tabId)!
+      const from = this.tabWindow.get(tabId)
       if (from === windowId) {
         await bridge.call('activate', tabId)
-      } else {
+      } else if (from !== undefined) {
         // The window giving the page up keeps the entry selected, paused.
         const src = this.windows.get(from)
         if (src?.activeEntryId === entryId) await this.pause(from, entryId)
         else await this.keepWindowOpen(from, [tabId])
-        this.tabWindow.set(tabId, windowId)
+        if (this.windowGen.get(windowId) !== gen) return
         await bridge.call('move', { tabId, windowId })
+        this.tabWindow.set(tabId, windowId)
       }
     } else {
       const entry = this.entry(entryId)
       if (!entry) return
-      if (!(await this.restore(windowId, entryId))) await this.createTab(windowId, entry.url || NEW_TAB_URL, entryId)
+      const active = this.windowGen.get(windowId) === gen
+      if (!(await this.restore(windowId, entryId))) {
+        await this.createTab(windowId, entry.url || NEW_TAB_URL, entryId, { active })
+      }
+      if (this.windowGen.get(windowId) !== gen) return
     }
     await this.showSplit(windowId)
     await this.dropPlaceholders(windowId)
-    this.pushAll()
+    this.queuePush()
   }
 
   // A window showing a split has every one of its pages: the others are
   // moved over from other windows or reopened, in the background, and the
   // window's own tab stays active.
-  private async showSplit(windowId: number): Promise<void> {
+  private async showSplit(windowId: number, claimedSplits?: Set<string>): Promise<void> {
     const b = this.windows.get(windowId)
     const active = b?.activeEntryId
-    if (!b || !active) return
+    if (!b || !active || !this.bridge) return
+    const ws = this.model.workspaces.find((w) => w.id === b.workspaceId)
+    const split = ws ? M.splitOf(ws, active) : undefined
+    if (split && claimedSplits) {
+      if (claimedSplits.has(split.id)) return
+      claimedSplits.add(split.id)
+    }
     const others = this.splitMembers(active).filter((id) => id !== active)
     if (!others.length) return
-    const bridge = this.bridge!
+    const bridge = this.bridge
     let activated = false
     for (const id of others) {
       const tabId = this.tabOf.get(id)
       if (tabId !== undefined) {
-        const from = this.tabWindow.get(tabId)!
-        if (from === windowId) continue
+        const from = this.tabWindow.get(tabId)
+        if (from === undefined || from === windowId) continue
         const src = this.windows.get(from)
         if (src?.activeEntryId === id) await this.pause(from, id)
         else await this.keepWindowOpen(from, [tabId])
-        this.tabWindow.set(tabId, windowId)
         await bridge.call('move', { tabId, windowId, active: false })
+        this.tabWindow.set(tabId, windowId)
       } else {
         const entry = this.entry(id)
         if (!entry) continue
@@ -1222,14 +1435,21 @@ export class GroveHost {
     }
     // Restoring a page makes it active; the window's own tab comes back.
     const own = this.tabOf.get(active)
-    if (activated && b.activeEntryId === active && own !== undefined) await bridge.call('activate', own).catch(() => {})
+    if (activated && b.activeEntryId === active && own !== undefined) await bridge.call('activate', own).catch(this.quiet('activate'))
     this.queueOrder()
   }
 
   // After splits changed: every window showing one has all its pages.
-  private async showSplits(): Promise<void> {
-    for (const windowId of this.windows.keys()) await this.showSplit(windowId)
-    this.pushAll()
+  // Visit `preferWindowId` first so two windows on the same split never steal panes in a loop.
+  private async showSplits(preferWindowId?: number): Promise<void> {
+    const claimed = new Set<string>()
+    const ids = [...this.windows.keys()]
+    if (preferWindowId !== undefined && this.windows.has(preferWindowId)) {
+      ids.splice(ids.indexOf(preferWindowId), 1)
+      ids.unshift(preferWindowId)
+    }
+    for (const windowId of ids) await this.showSplit(windowId, claimed)
+    this.queuePush()
   }
 
   // An unloaded pin or Essential goes back to its own page: selecting it
@@ -1253,11 +1473,12 @@ export class GroveHost {
     const pin = found?.entry.pin
     if (!found || !pin) return
     const tabId = this.tabOf.get(entryId)
-    if (separate && found.workspace && tabId !== undefined && !M.samePage(found.entry.url, pin.url)) {
+    const targetWsId = found.workspace?.id ?? (!this.blankOf(windowId) ? this.bindWindow(windowId).workspaceId : undefined)
+    if (separate && targetWsId && tabId !== undefined && !M.samePage(found.entry.url, pin.url)) {
       const { url, title, favicon } = found.entry
       let fresh: Entry | undefined
       this.update((m) =>
-        M.withWorkspace(m, found.workspace!.id, (ws) => {
+        M.withWorkspace(m, targetWsId, (ws) => {
           const pins = ws.entries.filter((e) => e.pinned).length
           ;[ws, fresh] = M.addEntry(ws, { url, title, favicon }, { index: pins })
           return ws
@@ -1266,6 +1487,12 @@ export class GroveHost {
       // The open page is the new tab's now; the pin has none.
       this.unmap(entryId)
       this.map(fresh!.id, tabId)
+      // If another window held this tab active, switch its binding to `fresh`.
+      const tabWin = this.tabWindow.get(tabId)
+      if (tabWin !== undefined && tabWin !== windowId) {
+        const other = this.windows.get(tabWin)
+        if (other?.activeEntryId === entryId && other.workspaceId === targetWsId) other.activeEntryId = fresh!.id
+      }
       this.backToPin(entryId)
       this.queueOrder()
     } else if (tabId !== undefined) {
@@ -1307,7 +1534,7 @@ export class GroveHost {
           for (const tabs of Object.values(order)) tabs.forEach((t, i) => this.tabIndex.set(t, i))
           this.queuePush()
         })
-        .catch(() => {})
+        .catch(this.quiet('order'))
     }, 30)
   }
 
@@ -1332,11 +1559,12 @@ export class GroveHost {
     const affected = [...this.windows].filter(([, b]) => b.activeEntryId && ids.has(b.activeEntryId)).map(([id]) => id)
     const siblings = new Map(affected.map((w) => [w, this.shownBy(this.windows.get(w)!)]))
     const tabs = entryIds.map((id) => this.tabOf.get(id)).filter((t) => t !== undefined)
+    entryIds.forEach((id) => this.unmap(id))
     this.closeEntries(entryIds)
     const byWindow = new Map<number, number[]>()
     for (const t of tabs) {
-      const w = this.tabWindow.get(t)!
-      byWindow.set(w, [...(byWindow.get(w) ?? []), t])
+      const w = this.tabWindow.get(t)
+      if (w !== undefined) byWindow.set(w, [...(byWindow.get(w) ?? []), t])
     }
     for (const [windowId, windowTabs] of byWindow) {
       if (this.blankOf(windowId)?.entries.length === 0) await this.closeBlank(windowId)
@@ -1344,7 +1572,7 @@ export class GroveHost {
     }
     await this.closeTabs(tabs.filter((t) => !this.closingWindows.has(this.tabWindow.get(t)!)))
     for (const w of affected) await this.afterLoss(w, { prefer: siblings.get(w), lost: entryIds })
-    this.pushAll()
+    this.queuePush()
   }
 
   // The tab search's tabs: the Essentials, and every workspace's (the
@@ -1392,9 +1620,9 @@ export class GroveHost {
     b.workspaceId = workspaceId
     b.activeEntryId = ws.activeEntryId ?? M.mostRecent(ws.entries)?.id
     this.update((m) => ({ ...m, lastActiveWorkspaceId: workspaceId }))
-    this.pushAll()
+    this.queuePush()
     await this.showActive(windowId)
-    this.pushAll()
+    this.queuePush()
   }
 
   // ---- Agents (host/agents.ts) ----
@@ -1412,7 +1640,7 @@ export class GroveHost {
     try {
       await this.agentTab(entry.id)
     } catch (e) {
-      this.closeEntries([entry.id])
+      await this.closeEntriesEverywhere([entry.id]).catch(() => {})
       throw e
     }
     return entry.id
@@ -1423,6 +1651,12 @@ export class GroveHost {
   async agentTab(entryId: string): Promise<number> {
     const open = this.tabOf.get(entryId)
     if (open !== undefined) return open
+    const pending = this.pendingTabs.get(entryId)
+    if (pending) {
+      await pending.catch(() => {})
+      const ready = this.tabOf.get(entryId)
+      if (ready !== undefined) return ready
+    }
     const entry = this.entry(entryId)
     if (!entry || !M.workspaceOfEntry(this.model, entryId)?.agent) throw new Error('the tab was closed')
     // A window on the Agents workspace, else the user's first window (not a
@@ -1434,14 +1668,23 @@ export class GroveHost {
     // A window on the Agents workspace showing nothing yet shows it.
     const show = this.shows(b, entryId) && !b.activeEntryId
     if (show) this.setActive(windowId, b, entryId)
-    await this.createTab(windowId, entry.url || 'about:blank', entryId, { active: show })
-    // (Its created event, which maps it, may come after the call returns.)
-    for (let i = 0; i < 100 && !this.tabOf.has(entryId); i++) await new Promise((r) => setTimeout(r, 50))
-    const tabId = this.tabOf.get(entryId)
-    if (tabId === undefined) throw new Error('Chrome did not open the tab')
-    await this.dropPlaceholders(windowId)
-    this.pushAll()
-    return tabId
+    let tabId: number | undefined
+    const run = (async () => {
+      await this.createTab(windowId, entry.url || 'about:blank', entryId, { active: show })
+      // (Its created event, which maps it, may come after the call returns.)
+      for (let i = 0; i < 100 && !this.tabOf.has(entryId); i++) await new Promise((r) => setTimeout(r, 50))
+      tabId = this.tabOf.get(entryId)
+      if (tabId === undefined) throw new Error('Chrome did not open the tab')
+      await this.dropPlaceholders(windowId)
+      this.queuePush()
+    })()
+    this.pendingTabs.set(entryId, run)
+    try {
+      await run
+      return tabId!
+    } finally {
+      if (this.pendingTabs.get(entryId) === run) this.pendingTabs.delete(entryId)
+    }
   }
 
   // An agent's mouse press on its page. Chrome gives a page pressed on the
@@ -1453,7 +1696,7 @@ export class GroveHost {
     const windowId = tabId === undefined ? undefined : this.tabWindow.get(tabId)
     const b = windowId === undefined ? undefined : this.windows.get(windowId)
     if (windowId === undefined || !b || this.shownBy(b).includes(entryId)) return press()
-    const holder = await this.ui.keyboard(windowId).catch(() => undefined)
+    const holder = await this.ui.keyboard(windowId).catch(this.quiet('keyboard', undefined))
     try {
       await press()
     } finally {
@@ -1481,7 +1724,7 @@ export class GroveHost {
     const b = this.windows.get(windowId)
     const own = b?.activeEntryId ? this.tabOf.get(b.activeEntryId) : undefined
     if (own === undefined || this.tabWindow.get(own) !== windowId) return
-    void this.bridge?.call('activate', own).catch(() => {})
+    void this.bridge?.call('activate', own).catch(this.quiet('activate'))
   }
 
   // ---- Internals ----
@@ -1501,7 +1744,7 @@ export class GroveHost {
   // show a blank placeholder tab under the UI's paused overlay (activated
   // first, so Chrome doesn't pick one of the window's other tabs).
   private async pause(windowId: number, entryId: string): Promise<void> {
-    const snapshot = await this.bridge!.call<string | null>('capture', windowId).catch(() => null)
+    const snapshot = await this.bridge!.call<string | null>('capture', windowId).catch(this.quiet('capture', null))
     if (snapshot) this.snapshots.set(entryId, snapshot)
     else this.snapshots.delete(entryId)
     const placeholder = [...this.placeholders].find((t) => this.tabWindow.get(t) === windowId)
@@ -1532,10 +1775,10 @@ export class GroveHost {
     const next = here.find((e) => opts.prefer?.includes(e.id)) ?? M.mostRecent(here)
     b.activeEntryId = next?.id
     if (next) {
-      await this.bridge?.call('activate', this.tabOf.get(next.id))
+      await this.bridge?.call('activate', this.tabOf.get(next.id)).catch(this.quiet('activate'))
       await this.dropPlaceholders(windowId)
     }
-    this.pushAll()
+    this.queuePush()
   }
 
   // Workspaces no window shows keep no pages.
@@ -1564,15 +1807,21 @@ export class GroveHost {
     }
     for (const [w, ids] of byWindow) await this.keepWindowOpen(w, ids)
     tabs.forEach((t) => this.closingByHost.add(t))
+    let failed = false
     const sessions = await this.bridge!.call<Record<string, string>>('unload', tabs).catch((e: unknown) => {
+      failed = true
       this.log('unload failed', e)
       return {}
     })
+    if (failed) {
+      tabs.forEach((t) => this.closingByHost.delete(t))
+      void this.resync().catch(this.quiet('resync'))
+    }
     for (const [tabId, sessionId] of Object.entries(sessions)) {
       const entryId = entryOfTab.get(Number(tabId))
       if (entryId) this.sessions.set(entryId, sessionId)
     }
-    this.pushAll()
+    this.queuePush()
   }
 
   // Reopens an unloaded entry's page whole, if Chrome still has it.
@@ -1582,7 +1831,7 @@ export class GroveHost {
     this.sessions.delete(entryId)
     const requestId = `r${this.nextRequest++}`
     this.requests.set(requestId, { entryId })
-    const tab = await this.bridge!.call<BridgeTab | null>('restore', { sessionId, windowId, requestId }).catch(() => null)
+    const tab = await this.bridge!.call<BridgeTab | null>('restore', { sessionId, windowId, requestId }).catch(this.quiet('restore', null))
     if (!tab) this.requests.delete(requestId)
     return !!tab
   }
@@ -1613,29 +1862,53 @@ export class GroveHost {
   // user typed and hasn't sent.
   private async unloadIdle(): Promise<void> {
     const minutes = this.settings?.get().unloadAfter ?? DEFAULT_SETTINGS.unloadAfter
-    if (!this.bridge || this.startup.size) return
+    if (!this.bridge || this.startup.size || this.unloadingIdle) return
     this.noteShown()
     if (!minutes) return
-    const now = Date.now()
-    const idle: string[] = []
-    for (const [entryId, tabId] of this.tabOf) {
-      // Private tabs stay open (see PRIVATE_REFUSES).
-      if (M.workspaceOfEntry(this.model, entryId)?.private) continue
-      // Nor does a page an agent is driving.
-      if (this.agentDriven?.(entryId)) continue
-      const since = this.shownAt.get(tabId)
-      if (since === undefined) this.shownAt.set(tabId, now)
-      else if (now - since >= minutes * 60_000 && !this.audible.has(tabId) && !this.permissions.some((p) => p.tabId === tabId)) {
-        idle.push(entryId)
+    this.unloadingIdle = true
+    try {
+      const now = Date.now()
+      const candidates = new Set<string>()
+      for (const [entryId, tabId] of this.tabOf) {
+        // Private tabs stay open (see PRIVATE_REFUSES).
+        if (M.workspaceOfEntry(this.model, entryId)?.private) continue
+        // Nor does a page an agent is driving.
+        if (this.agentDriven?.(entryId)) continue
+        const since = this.shownAt.get(tabId)
+        if (since === undefined) this.shownAt.set(tabId, now)
+        else if (now - since >= minutes * 60_000 && !this.audible.has(tabId) && !this.permissions.some((p) => p.tabId === tabId)) {
+          candidates.add(entryId)
+        }
       }
+      // Splits unload whole or stay whole: drop any split whose live partners aren't all idle.
+      const idle: string[] = []
+      const checked = new Set<string>()
+      for (const entryId of candidates) {
+        if (checked.has(entryId)) continue
+        const group = this.splitMembers(entryId)
+        group.forEach((id) => checked.add(id))
+        const liveGroup = group.filter((id) => this.tabOf.has(id))
+        if (liveGroup.every((id) => candidates.has(id))) idle.push(...liveGroup)
+      }
+      const keep = await Promise.all(idle.map((id) => this.bridge!.call<boolean>('edited', this.tabOf.get(id)).catch(this.quiet('edited', true))))
+      const keepSet = new Set(idle.filter((_, i) => keep[i]))
+      // Shown again while that was asked.
+      const shown = new Set([...this.windows.values()].flatMap((b) => this.shownBy(b)))
+      const go: string[] = []
+      const seenGo = new Set<string>()
+      for (const id of idle) {
+        if (seenGo.has(id)) continue
+        const group = this.splitMembers(id)
+        group.forEach((g) => seenGo.add(g))
+        const liveGroup = group.filter((g) => this.tabOf.has(g))
+        if (liveGroup.length && liveGroup.every((g) => !keepSet.has(g) && !shown.has(g))) go.push(...liveGroup)
+      }
+      if (!go.length) return
+      this.log(`unloading ${go.length} idle tab(s)`)
+      await this.unload(go)
+    } finally {
+      this.unloadingIdle = false
     }
-    const keep = await Promise.all(idle.map((id) => this.bridge!.call<boolean>('edited', this.tabOf.get(id)).catch(() => true)))
-    // Shown again while that was asked.
-    const shown = new Set([...this.windows.values()].flatMap((b) => this.shownBy(b)))
-    const go = idle.filter((id, i) => !keep[i] && !shown.has(id) && this.tabOf.has(id))
-    if (!go.length) return
-    this.log(`unloading ${go.length} idle tab(s)`)
-    await this.unload(go)
   }
 
   private get autoOrganize(): boolean {
@@ -1662,8 +1935,8 @@ export class GroveHost {
     const ai = this.workersAi?.runner()
     if (!ai) return
     this.organizing.add(workspaceId)
-    this.organizeError = undefined
-    this.pushAll()
+    this.organizeErrors.delete(workspaceId)
+    this.queuePush()
     try {
       const { request, ids } = prepare(ws, tabs)
       const answer = await runOrganize(ai, request)
@@ -1673,11 +1946,11 @@ export class GroveHost {
         this.update((m) => M.withWorkspace(m, workspaceId, (w) => applyOrganize(w, answer, ids)))
       }
     } catch (e) {
-      this.organizeError = e instanceof Error ? e.message : String(e)
+      this.organizeErrors.set(workspaceId, e instanceof Error ? e.message : String(e))
       this.log('organize', e)
     } finally {
       this.organizing.delete(workspaceId)
-      this.pushAll()
+      this.queuePush()
     }
   }
 
@@ -1698,7 +1971,7 @@ export class GroveHost {
 
   // Chrome closes a window when its last tab leaves; give it a placeholder.
   private async keepWindowOpen(windowId: number, leaving: number[]): Promise<void> {
-    const remaining = this.tabsIn(windowId).filter((t) => !leaving.includes(t))
+    const remaining = this.tabsIn(windowId).filter((t) => !leaving.includes(t) && !this.closingByHost.has(t))
     if (remaining.length === 0) await this.createTab(windowId, NEW_TAB_URL, undefined, { placeholder: true, active: false })
   }
 
@@ -1716,13 +1989,21 @@ export class GroveHost {
   ): Promise<void> {
     const requestId = `r${this.nextRequest++}`
     this.requests.set(requestId, { entryId, placeholder: opts.placeholder })
-    await this.bridge!.call('create', { windowId, url, active: opts.active ?? true, requestId })
+    try {
+      await this.bridge!.call('create', { windowId, url, active: opts.active ?? true, requestId })
+    } catch (e) {
+      this.requests.delete(requestId)
+      throw e
+    }
   }
 
   private async closeTabs(tabIds: number[]): Promise<void> {
     if (!tabIds.length) return
     tabIds.forEach((t) => this.closingByHost.add(t))
-    await this.bridge!.call('remove', tabIds).catch((e: unknown) => this.log('remove failed', e))
+    await this.bridge!.call('remove', tabIds).catch((e: unknown) => {
+      tabIds.forEach((t) => this.closingByHost.delete(t))
+      this.log('remove failed', e)
+    })
   }
 
   private tabsIn(windowId: number): number[] {
@@ -1733,6 +2014,7 @@ export class GroveHost {
     ids.forEach((id) => {
       this.snapshots.delete(id)
       this.sessions.delete(id)
+      this.organized.delete(id)
     })
     this.update((m) => M.removeEntries(m, ids))
   }
@@ -1766,6 +2048,10 @@ export class GroveHost {
   }
 
   private map(entryId: string, tabId: number): void {
+    const oldTab = this.tabOf.get(entryId)
+    if (oldTab !== undefined && oldTab !== tabId) this.entryOf.delete(oldTab)
+    const oldEntry = this.entryOf.get(tabId)
+    if (oldEntry !== undefined && oldEntry !== entryId) this.tabOf.delete(oldEntry)
     this.tabOf.set(entryId, tabId)
     this.entryOf.set(tabId, entryId)
   }
@@ -1804,24 +2090,30 @@ export class GroveHost {
   // entry keep showing it.
   async applySynced(synced: Model, remap: ReadonlyMap<string, string>): Promise<void> {
     const prev = this.model
-    // Blank windows keep their own tabs, and agents theirs.
-    const next = { ...synced, workspaces: [...synced.workspaces, ...prev.workspaces.filter((w) => w.blank || w.agent)] }
-    const idsOf = (m: Model) => new Set([...m.essentials, ...m.workspaces.flatMap((w) => w.entries)].map((e) => e.id))
-    const kept = idsOf(next)
-    const gone = [...idsOf(prev)].filter((id) => !kept.has(id))
-    const moved = [...kept].filter((id) => {
-      const was = M.findEntry(prev, id)
-      return was && was.workspace?.id !== M.findEntry(next, id)!.workspace?.id
-    })
+    // Blank windows keep their own tabs, and agents theirs (agents before blank).
+    const agents = prev.workspaces.filter((w) => w.agent)
+    const blanks = prev.workspaces.filter((w) => w.blank)
+    const next = M.keepPins({ ...synced, workspaces: [...synced.workspaces, ...agents, ...blanks] })
+    const whereOf = (m: Model): Map<string, string | undefined> => {
+      const map = new Map<string, string | undefined>()
+      for (const e of m.essentials) map.set(e.id, undefined)
+      for (const w of m.workspaces) for (const e of w.entries) map.set(e.id, w.id)
+      return map
+    }
+    const prevWhere = whereOf(prev)
+    const nextWhere = whereOf(next)
+    const gone = [...prevWhere.keys()].filter((id) => !nextWhere.has(id))
+    const moved = [...nextWhere.keys()].filter((id) => prevWhere.has(id) && prevWhere.get(id) !== nextWhere.get(id))
     this.model = next
-    this.store.save(synced)
+    this.store.save(M.withoutBlank(next))
     const rebound: number[] = []
     for (const [windowId, b] of this.windows) {
-      if (next.workspaces.some((w) => w.id === b.workspaceId)) continue
-      const to = remap.get(b.workspaceId)
-      b.workspaceId = to && next.workspaces.some((w) => w.id === to) ? to : next.lastActiveWorkspaceId
+      if (!next.workspaces.some((w) => w.id === b.workspaceId)) {
+        const to = remap.get(b.workspaceId)
+        b.workspaceId = to && next.workspaces.some((w) => w.id === to) ? to : next.lastActiveWorkspaceId
+        rebound.push(windowId)
+      }
       if (b.activeEntryId && !this.shows(b, b.activeEntryId)) b.activeEntryId = undefined
-      rebound.push(windowId)
     }
     this.pushAll()
     if (!this.bridge) return
@@ -1829,7 +2121,8 @@ export class GroveHost {
     await this.closeEntriesEverywhere(gone)
     for (const id of moved) await this.settle(id)
     for (const windowId of rebound) if (!this.windows.get(windowId)?.activeEntryId) await this.showActive(windowId)
-    this.pushAll()
+    await this.showSplits()
+    this.queuePush()
   }
 
   // Once sync has caught up at launch, if the user was last on another
@@ -1888,14 +2181,19 @@ export class GroveHost {
     this.reclaimQueued = setTimeout(() => {
       this.reclaimQueued = undefined
       const claimed = new Set<string>()
+      const pausedIds = new Set<string>()
       for (const [windowId, b] of this.windows) {
+        if (this.closingWindows.has(windowId)) continue
         const paused = this.pausedIn(windowId, b)
-        if (!paused || claimed.has(paused.entryId) || this.activating.has(paused.entryId)) continue
+        if (!paused) continue
+        pausedIds.add(paused.entryId)
+        if (claimed.has(paused.entryId) || this.activating.has(paused.entryId)) continue
         const holder = this.windows.get(this.tabWindow.get(this.tabOf.get(paused.entryId)!)!)
         if (holder && this.shownBy(holder).includes(paused.entryId)) continue
         claimed.add(paused.entryId)
         void this.activateIn(windowId, paused.entryId).catch((e: unknown) => this.log('reclaim', e))
       }
+      for (const id of this.snapshots.keys()) if (!pausedIds.has(id)) this.snapshots.delete(id)
     }, 100)
   }
 
@@ -1997,7 +2295,7 @@ export class GroveHost {
       sync: this.sync?.status() ?? { state: 'off', pending: 0 },
       downloads: this.downloads.filter((d) => !!d.incognito === !!ws.private),
       private: ws.private,
-      organize: { available: !ws.blank && !!this.workersAi?.status().accountId, busy: this.organizing.has(ws.id), error: this.organizeError },
+      organize: { available: !ws.blank && !!this.workersAi?.status().accountId, busy: this.organizing.has(ws.id), error: this.organizeErrors.get(ws.id) },
       workersAi: this.workersAi?.status() ?? {},
       store: this.storeIn(b),
       translate: this.translateIn(b),

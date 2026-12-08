@@ -18,14 +18,20 @@ if [ "$(node -p 'process.versions.node.split(".")[0] >= 23')" != true ]; then
   exit 1
 fi
 
-node build.mjs
+node build.ts
 
 bundle="$(dirname "$(readlink -f "$bin" 2>/dev/null || echo "$bin")")"
 if [ -f "$bundle/bundle.json" ]; then
   app="${XDG_DATA_HOME:-$HOME/.local/share}/grove/app"
   mkdir -p "$app"
   rsync -a --delete --exclude .installed --exclude .healthy --exclude .starts \
-    launcher host shared extension dist package.json "$app/"
+    launcher host shared dist package.json "$app/"
+  # Keep the bundle's start script in sync with this checkout (e.g. launcher
+  # entrypoint changes from grove.mjs -> grove.ts) when writable.
+  if [ -w "$bundle/grove" ]; then
+    cp packaging/linux/grove "$bundle/grove"
+    chmod +x "$bundle/grove"
+  fi
   # A checkout's copy: the launcher hot-reloads its UI, and the start
   # script never rolls it back (that's for releases that don't start).
   echo "checkout $(pwd) $(git rev-parse --short HEAD 2>/dev/null || true)" > "$app/.installed"
@@ -37,7 +43,7 @@ if [ -f "$bundle/bundle.json" ]; then
 fi
 
 mkdir -p "$dest"
-rsync -a --delete launcher host shared extension dist package.json "$dest/"
+rsync -a --delete launcher host shared dist package.json "$dest/"
 # Marks the copy as installed: it may update itself from GitHub releases.
 echo "checkout $(pwd) $(git rev-parse --short HEAD 2>/dev/null || true)" > "$dest/.installed"
 
@@ -51,10 +57,10 @@ mkdir -p "$(dirname "$bin")"
 cat > "$bin" <<SH
 #!/usr/bin/env bash
 # Grove (grove-ui, installed from $(pwd) by install.sh).
-case "\${1:-}" in sync | mcp) exec "$node" "$dest/launcher/grove.mjs" "\$@" ;; esac
+case "\${1:-}" in sync | mcp) exec "$node" "$dest/launcher/grove.ts" "\$@" ;; esac
 log="\${XDG_CACHE_HOME:-\$HOME/.cache}/grove/grove.log"
 mkdir -p "\$(dirname "\$log")"
-exec "$node" "$dest/launcher/grove.mjs" "\$@" >>"\$log" 2>&1
+exec "$node" "$dest/launcher/grove.ts" "\$@" >>"\$log" 2>&1
 SH
 chmod +x "$bin"
 echo "installed: $bin -> $dest"

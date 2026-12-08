@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { holdWebiumUi } from '../scripts/webium-pak.mjs'
+import { holdWebiumUi } from '../scripts/webium-pak.ts'
 
 // A version 5 .pak with these resources and one alias (id 9 -> entry 0).
-function pak(resources) {
+function pak(resources: [number, Buffer][]): Buffer {
   const header = Buffer.alloc(12)
   header.writeUInt32LE(5, 0)
   header.writeUInt8(1, 4)
@@ -26,9 +26,9 @@ function pak(resources) {
   return Buffer.concat([header, table, alias, ...resources.map(([, d]) => d)])
 }
 
-function entries(buf) {
+function entries(buf: Buffer): Map<number, Buffer> {
   const n = buf.readUInt16LE(8)
-  const at = (i) => buf.readUInt32LE(12 + i * 6 + 2)
+  const at = (i: number): number => buf.readUInt32LE(12 + i * 6 + 2)
   return new Map(Array.from({ length: n }, (_, i) => [buf.readUInt16LE(12 + i * 6), buf.subarray(at(i), at(i + 1))]))
 }
 
@@ -49,7 +49,7 @@ describe('holdWebiumUi', () => {
     const e = entries(out)
     expect(e.get(1)).toEqual(other)
     expect(e.get(3)).toEqual(Buffer.from('last'))
-    const html = gunzipSync(e.get(2)).toString()
+    const html = gunzipSync(e.get(2)!).toString()
     expect(html).toContain(':root.grove webui-browser-app')
     expect(html).toContain('<webui-browser-app>')
     // The alias table is kept.

@@ -62,24 +62,42 @@ function finish(): void {
   catcher = undefined
   const run = pending
   pending = []
-  for (const f of run) f()
+  for (const f of run) {
+    try {
+      f()
+    } catch (err) {
+      console.error('[grove] keyboard callback error', err)
+    }
+  }
+}
+
+// Whether an element is a tab's embedded page surface (<embed> under
+// SurfaceEmbed, or <iframe> under GuestContents).
+export function isPageSurface(el: Element | null | undefined): boolean {
+  return el instanceof HTMLElement && (el.tagName === 'EMBED' || el.tagName === 'IFRAME') && el.classList.contains('content')
 }
 
 // Gives the window's page the keyboard back.
 export function returnToPage(): void {
   let el: Element | null = document.activeElement
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
-  if (el instanceof HTMLElement && el.tagName !== 'EMBED') el.blur()
+  if (el instanceof HTMLElement && !isPageSurface(el)) el.blur()
   const embed = activeEmbed()
   if (!embed) return
   embed.blur()
-  // (Past the URL bar's own override of <embed>.focus, which skips New
-  // Tab pages.)
+  // (Past the URL bar's own override of .focus, which skips New Tab pages.)
   HTMLElement.prototype.focus.call(embed)
 }
 
 // The active tab's <embed>, inside its cr-tab-webview.
 export function activeEmbed(): HTMLElement | undefined {
+  const app = document.querySelector('webui-browser-app')?.shadowRoot
+  if (!app) return undefined
+  const direct = app
+    .querySelector('content-region')
+    ?.shadowRoot?.querySelector('cr-tab-webview.active')
+    ?.shadowRoot?.querySelector<HTMLElement>('.content')
+  if (direct) return direct
   let found: HTMLElement | undefined
   const walk = (root: ParentNode): void => {
     for (const el of root.querySelectorAll('*')) {
@@ -89,8 +107,7 @@ export function activeEmbed(): HTMLElement | undefined {
       } else if (el.shadowRoot) walk(el.shadowRoot)
     }
   }
-  const app = document.querySelector('webui-browser-app')?.shadowRoot
-  if (app) walk(app)
+  walk(app)
   return found
 }
 

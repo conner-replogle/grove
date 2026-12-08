@@ -21,12 +21,14 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3.6.3
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec tsc --noEmit
-      - run: pnpm exec vitest run
-      - run: node build.mjs
-      - name: Sync server
+      - name: Sync server dependencies
         working-directory: sync-worker
-        run: pnpm install --frozen-lockfile && pnpm exec tsc --noEmit
+        run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Check compiled JS bundles
+        run: for f in dist/grove-ui.js dist/extension/*.js; do node --check "$f"; done
 
   packaging:
     runs-on: ubuntu-24.04
@@ -51,5 +53,3 @@ jobs:
           test -z "$(gofmt -l .)"
           go vet .
           go build -o /dev/null .
-      - name: Bundle scripts
-        run: for f in scripts/*.mjs launcher/*.mjs; do node --check "$f"; done

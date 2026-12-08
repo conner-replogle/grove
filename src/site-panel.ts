@@ -23,9 +23,10 @@ import shareSvg from 'lucide-static/icons/share.svg'
 import slidersSvg from 'lucide-static/icons/sliders-horizontal.svg'
 import volumeSvg from 'lucide-static/icons/volume-2.svg'
 import type { EntryView, SiteInfo, WindowState } from '../shared/protocol.ts'
-import { anchorAt, POPUP_REACH } from './extensions-anchor'
+import { anchorAt, CHROME_MENU_REACH, POPUP_REACH } from './extensions-anchor'
 import { send, subscribe } from './host-client'
 import { icons } from './icons'
+import { deepActiveElement } from './keyboard'
 import { WHAT } from './permission-prompt'
 import { svg } from './svg'
 
@@ -41,7 +42,15 @@ const SETTINGS: Record<string, [icon: string, label: string]> = {
   javascript: [codeSvg, 'Run JavaScript'],
   images: [imageSvg, 'Show images']
 }
-const SETTING_WORD: Record<string, string> = { allow: 'Allowed', block: 'Blocked', ask: 'Ask', granted: 'Allowed', denied: 'Blocked' }
+const SETTING_WORD: Record<string, string> = {
+  allow: 'Allowed',
+  block: 'Blocked',
+  ask: 'Ask',
+  session_only: 'Session only',
+  detect_important_content: 'Ask',
+  granted: 'Allowed',
+  denied: 'Blocked'
+}
 
 const PANEL_WIDTH = 340
 const STORE_URL = 'https://chromewebstore.google.com/'
@@ -73,6 +82,8 @@ export function showSitePanel(): void {
   let panel: HTMLElement | undefined
   let openFor: string | undefined
   let clearArmed = false
+  let lastRenderKey = ''
+  let retrying = false
 
   const copy = iconButton('grove-copy-link', linkSvg, 'Copy link')
   const opener = iconButton('grove-site-button', slidersSvg, 'Site settings, extensions and more')
@@ -116,7 +127,16 @@ export function showSitePanel(): void {
 
   const place = (): void => {
     const box = root()?.querySelector('#addressBox')
-    if (!box) return void requestAnimationFrame(place)
+    if (!box) {
+      if (!retrying) {
+        retrying = true
+        requestAnimationFrame(() => {
+          retrying = false
+          place()
+        })
+      }
+      return
+    }
     for (const b of [copy, opener]) if (b.parentNode !== box) box.append(b)
     const url = active()?.url ?? ''
     copy.hidden = opener.hidden = !isPageUrl(url) && !url.startsWith('chrome://')
@@ -133,6 +153,7 @@ export function showSitePanel(): void {
     panel = undefined
     openFor = undefined
     clearArmed = false
+    lastRenderKey = ''
     opener.classList.remove('open')
   }
 
@@ -140,7 +161,10 @@ export function showSitePanel(): void {
     const entry = active()
     if (!entry || !opener.getClientRects().length) return
     openFor = entry.id
+    lastRenderKey = ''
     panel = el('div', 'grove-site-panel')
+    panel.setAttribute('role', 'dialog')
+    panel.setAttribute('aria-label', 'Site settings, extensions and actions')
     panel.addEventListener('pointerdown', (e) => e.stopPropagation())
     opener.classList.add('open')
     root()?.append(panel)
@@ -148,11 +172,12 @@ export function showSitePanel(): void {
     const r = opener.getBoundingClientRect()
     const center = r.left + r.width / 2
     const left = Math.max(8, Math.min(center - PANEL_WIDTH / 2, innerWidth - PANEL_WIDTH - 8))
+    const arrowX = Math.max(16, Math.min(PANEL_WIDTH - 16, center - left))
     panel.style.left = `${left}px`
     panel.style.top = `${r.bottom + 10}px`
-    panel.style.setProperty('--arrow-x', `${center - left}px`)
+    panel.style.setProperty('--arrow-x', `${arrowX}px`)
     send({ type: 'siteInfo' })
-    render()
+    render(true)
   }
 
   // Chrome's own extension buttons (pinned or not), in the hidden bar.
@@ -174,16 +199,22 @@ export function showSitePanel(): void {
     )
   }
 
-  const render = (): void => {
+  const render = (force = false): void => {
     if (!panel) return
     const entry = active()
     if (!entry) return close()
-    const site: SiteInfo | undefined = state?.site?.url === entry.url ? state.site : undefined
-    const url = entry.url
-    panel.replaceChildren()
-
     // Gone with its button (the URL bar opened, or the page has none).
     if (!opener.getClientRects().length) return close()
+    const site: SiteInfo | undefined = state?.site?.url === entry.url ? state.site : undefined
+    const url = entry.url
+    const exts = extensionButtons()
+    const key = JSON.stringify([entry.id, url, state?.private, site, clearArmed, exts.map((e) => e.extensionId)])
+    if (!force && key === lastRenderKey) return
+    lastRenderKey = key
+    const activeEl = deepActiveElement() as HTMLElement | null
+    const focusClear = !!activeEl && panel.contains(activeEl) && activeEl.classList.contains('grove-site-clear')
+    const scroll = el('div', 'grove-site-body')
+    panel.replaceChildren(scroll)
 
     // Actions.
     const actions = el('div', 'grove-site-actions')
@@ -208,16 +239,17 @@ export function showSitePanel(): void {
       actions.append(share)
     }
     for (const b of actions.querySelectorAll('button')) b.disabled = !isPageUrl(url)
-    panel.append(actions)
-    if (site?.notice) panel.append(el('div', 'grove-site-notice', site.notice))
+    scroll.append(actions)
+    if (site?.notice) scroll.append(el('div', 'grove-site-notice', site.notice))
 
     // Extensions.
-    panel.append(el('div', 'grove-site-heading', 'Extensions'))
+    scroll.append(el('div', 'grove-site-heading', 'Extensions'))
     const grid = el('div', 'grove-site-extensions')
-    for (const ext of extensionButtons()) {
+    for (const ext of exts) {
       const tile = el('button', 'grove-site-extension')
       tile.type = 'button'
       tile.title = ext.title || ext.getAttribute('aria-label') || ''
+      tile.setAttribute('aria-label', tile.title || 'Extension')
       // Chrome's icon for it. (Webium's own icon handles come out blank
       // for these.)
       const icon = el('img')
@@ -237,7 +269,7 @@ export function showSitePanel(): void {
       send({ type: 'open', url: STORE_URL, newTab: true })
     })
     grid.append(add)
-    panel.append(grid)
+    scroll.append(grid)
 
     // Settings.
     const head = el('div', 'grove-site-heading')
@@ -251,12 +283,12 @@ export function showSitePanel(): void {
       })
       head.append(more)
     }
-    panel.append(head)
+    scroll.append(head)
     const rows = el('div', 'grove-site-settings')
-    const row = (icon: string, label: string, word: string, on: boolean, flip: () => void): void => {
+    const row = (icon: string, label: string, word: string, blocked: boolean, on: boolean, flip: () => void): void => {
       const b = el('button', 'grove-site-setting')
       b.type = 'button'
-      b.classList.toggle('blocked', !on)
+      b.classList.toggle('blocked', blocked)
       const i = el('span', 'grove-site-setting-icon')
       i.append(svg(icon))
       const text = el('span', 'grove-site-setting-text')
@@ -268,18 +300,20 @@ export function showSitePanel(): void {
     }
     for (const s of site?.settings ?? []) {
       const [icon, label] = SETTINGS[s.name] ?? [icons.globe, s.name]
-      const on = s.setting === 'allow'
-      row(icon, label, SETTING_WORD[s.setting] ?? s.setting, on, () =>
+      const on = s.setting === 'allow' || s.setting === 'session_only'
+      row(icon, label, SETTING_WORD[s.setting] ?? s.setting, s.setting === 'block', on, () =>
         send({ type: 'setSiteSetting', name: s.name, setting: on ? 'block' : 'allow' })
       )
     }
     for (const k of site?.kept ?? []) {
-      const [icon, label] = WHAT[k.kind]
+      const [icon, label] = WHAT[k.kind] ?? [icons.globe, k.kind]
       const on = k.setting === 'granted'
-      row(icon, label, SETTING_WORD[k.setting], on, () => send({ type: 'setKeptPermission', kind: k.kind, setting: on ? 'denied' : 'granted' }))
+      row(icon, label, SETTING_WORD[k.setting] ?? k.setting, k.setting === 'denied', on, () =>
+        send({ type: 'setKeptPermission', kind: k.kind, setting: on ? 'denied' : 'granted' })
+      )
     }
     if (!rows.childElementCount) rows.append(el('div', 'grove-site-empty', site ? 'Nothing set for this site' : '…'))
-    panel.append(rows)
+    scroll.append(rows)
 
     // Footer.
     const foot = el('div', 'grove-site-footer')
@@ -292,7 +326,7 @@ export function showSitePanel(): void {
       const button = root()?.querySelector<HTMLElement>('#locationIconButton')
       close()
       if (!button) return
-      void anchorAt(opener, 'kLocationIconElementId', undefined, 0, button).then(() => button.click())
+      void anchorAt(opener, 'kLocationIconElementId', undefined, CHROME_MENU_REACH, button).then(() => button.click())
     })
     const clear = iconButton('grove-site-clear', brushSvg, 'Clear cookies and site data')
     if (clearArmed) {
@@ -303,7 +337,7 @@ export function showSitePanel(): void {
     clear.addEventListener('click', () => {
       if (!clearArmed) {
         clearArmed = true
-        return render()
+        return render(true)
       }
       close()
       send({ type: 'clearSiteData' })
@@ -313,11 +347,12 @@ export function showSitePanel(): void {
       const button = root()?.querySelector<HTMLElement>('#appMenuButton')
       close()
       if (!button) return
-      void anchorAt(opener, 'kToolbarAppMenuButtonElementId', undefined, 0, button).then(() => button.click())
+      void anchorAt(opener, 'kToolbarAppMenuButtonElementId', undefined, CHROME_MENU_REACH, button).then(() => button.click())
     })
     // A private window's sites keep nothing past it.
     foot.append(...(state?.private ? [security, menu] : [security, clear, menu]))
-    panel.append(foot)
+    scroll.append(foot)
+    if (focusClear) clear.focus()
   }
 
   // Closes on a press elsewhere, Escape, or another page.
@@ -328,9 +363,17 @@ export function showSitePanel(): void {
     close()
   }
   addEventListener('pointerdown', outside, true)
-  addEventListener('keydown', (e) => {
-    if (panel && e.key === 'Escape') close()
-  })
+  addEventListener(
+    'keydown',
+    (e) => {
+      if (panel && e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        close()
+      }
+    },
+    true
+  )
   addEventListener('blur', () => close())
   addEventListener('resize', () => close())
 

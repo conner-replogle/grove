@@ -10,12 +10,26 @@ import { subscribe } from './host-client'
 
 export function coverUnpaintedPages(main: () => HTMLElement | null): void {
   let cover: HTMLElement | undefined
-  subscribe((s) => {
+  let last: WindowState | undefined
+  let retrying = false
+  const render = (): void => {
+    const s = last
+    if (!s) return
     const host = main()
-    const show = !!host && needsCover(s)
-    if (!show) {
+    const need = needsCover(s)
+    if (!need) {
       cover?.remove()
       cover = undefined
+      return
+    }
+    if (!host) {
+      if (!retrying) {
+        retrying = true
+        requestAnimationFrame(() => {
+          retrying = false
+          render()
+        })
+      }
       return
     }
     if (!cover) {
@@ -23,6 +37,10 @@ export function coverUnpaintedPages(main: () => HTMLElement | null): void {
       cover.className = 'grove-cover'
     }
     if (cover.parentNode !== host) host.append(cover)
+  }
+  subscribe((s) => {
+    last = s
+    render()
   })
 }
 
@@ -31,7 +49,8 @@ export function coverUnpaintedPages(main: () => HTMLElement | null): void {
 export function needsCover(s: WindowState): boolean {
   // A split's panes are each their own page; one cover would hide them all.
   if (s.paused || !s.activeEntryId || s.split) return false
-  const entry: EntryView | undefined = [...s.essentials, ...s.workspace.entries].find((e) => e.id === s.activeEntryId)
+  const entry: EntryView | undefined =
+    s.essentials.find((e) => e.id === s.activeEntryId) ?? s.workspace.entries.find((e) => e.id === s.activeEntryId)
   if (!entry) return false
   if (!entry.live) return true
   return entry.here && !entry.painted

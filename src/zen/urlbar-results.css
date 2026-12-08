@@ -28,7 +28,7 @@
 }
 :host([selected]) .container:not(.actions),
 :host([selected]) .container:not(.actions) * {
-  color: white !important;
+  color: contrast-color(color-mix(in srgb, var(--zen-primary-color) 50%, light-dark(#555, #333))) !important;
 }
 #focusIndicator { display: none !important; }
 

@@ -5,17 +5,31 @@
 import type { WindowState } from '../shared/protocol.ts'
 import { send, subscribe } from './host-client'
 
+const SAFE_SNAPSHOT_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i
+
 export function showPausedPages(main: () => HTMLElement | null): void {
   let overlay: HTMLElement | undefined
   let shown: WindowState['paused']
+  let last: WindowState | undefined
+  let retrying = false
 
-  subscribe((s) => {
-    const paused = s.paused
+  const render = (): void => {
+    const paused = last?.paused
     const host = main()
-    if (!paused || !host) {
+    if (!paused) {
       overlay?.remove()
       overlay = undefined
       shown = undefined
+      return
+    }
+    if (!host) {
+      if (!retrying) {
+        retrying = true
+        requestAnimationFrame(() => {
+          retrying = false
+          render()
+        })
+      }
       return
     }
     if (overlay?.isConnected && shown?.entryId === paused.entryId && shown.snapshot === paused.snapshot) {
@@ -26,7 +40,9 @@ export function showPausedPages(main: () => HTMLElement | null): void {
     overlay?.remove()
     overlay = document.createElement('div')
     overlay.className = 'grove-paused'
-    if (paused.snapshot) overlay.style.backgroundImage = `url("${paused.snapshot}")`
+    if (paused.snapshot && SAFE_SNAPSHOT_RE.test(paused.snapshot)) {
+      overlay.style.backgroundImage = `url("${paused.snapshot}")`
+    }
     const card = document.createElement('div')
     card.className = 'grove-paused-card'
     const title = document.createElement('div')
@@ -36,6 +52,7 @@ export function showPausedPages(main: () => HTMLElement | null): void {
     note.className = 'grove-paused-note'
     note.textContent = 'Open in another window'
     const button = document.createElement('button')
+    button.type = 'button'
     button.className = 'grove-paused-button'
     button.textContent = 'Show here'
     card.append(title, note, button)
@@ -43,5 +60,10 @@ export function showPausedPages(main: () => HTMLElement | null): void {
     const entryId = paused.entryId
     overlay.addEventListener('click', () => send({ type: 'activate', entryId }))
     host.append(overlay)
+  }
+
+  subscribe((s) => {
+    last = s
+    render()
   })
 }

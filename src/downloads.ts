@@ -9,6 +9,7 @@ import pauseSvg from 'lucide-static/icons/pause.svg'
 import playSvg from 'lucide-static/icons/play.svg'
 import rotateCcwSvg from 'lucide-static/icons/rotate-ccw.svg'
 import type { DownloadAction, DownloadView, WindowState } from '../shared/protocol.ts'
+import { deepActiveElement } from './keyboard'
 import { send, subscribe } from './host-client'
 import { icons } from './icons'
 import { svg } from './svg'
@@ -28,18 +29,27 @@ export interface Seen {
   primed: boolean
 }
 
+export function downloadProgress(running: DownloadView[]): { progress: number; indeterminate: boolean } {
+  const known = running.filter((d) => d.total > 0)
+  if (!known.length) return { progress: 0.1, indeterminate: true }
+  const total = known.reduce((n, d) => n + d.total, 0)
+  const got = known.reduce((n, d) => n + Math.min(d.received, d.total), 0)
+  return { progress: Math.max(0, Math.min(1, total > 0 ? got / total : 0)), indeterminate: false }
+}
+
 export function downloadsButton(s: WindowState, seen: Seen): HTMLButtonElement {
   const b = document.createElement('button')
+  b.type = 'button'
   b.className = 'tbtn downloads-button'
   b.title = 'Downloads'
+  b.setAttribute('aria-label', 'Downloads')
   b.append(svg(downloadSvg))
   const running = s.downloads.filter((d) => d.state === 'in_progress' && !d.paused)
   if (running.length) {
-    const total = running.reduce((n, d) => n + d.total, 0)
-    const got = running.reduce((n, d) => n + d.received, 0)
+    const { progress, indeterminate } = downloadProgress(running)
     b.classList.add('active')
-    b.style.setProperty('--progress', total ? String(got / total) : '0.1')
-    b.classList.toggle('indeterminate', !total)
+    b.style.setProperty('--progress', String(progress))
+    b.classList.toggle('indeterminate', indeterminate)
   }
   const fresh = s.downloads.some((d) => !seen.ids.has(d.id))
   for (const d of s.downloads) seen.ids.add(d.id)
@@ -52,14 +62,37 @@ export function downloadsButton(s: WindowState, seen: Seen): HTMLButtonElement {
 export function showDownloads(main: () => HTMLElement | null): void {
   let panel: HTMLElement | undefined
   let latest: DownloadView[] = []
+  let lastKey = ''
+
+  const onWindowKey = (e: KeyboardEvent): void => {
+    if (panel && e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      close()
+    }
+  }
+  const onBlur = (): void => close()
 
   const close = (): void => {
-    panel?.remove()
-    panel = undefined
-  }
-  const render = (): void => {
     if (!panel) return
+    window.removeEventListener('keydown', onWindowKey, true)
+    window.removeEventListener('blur', onBlur)
+    panel.remove()
+    panel = undefined
+    lastKey = ''
+  }
+  const render = (force = false): void => {
+    if (!panel) return
+    const key = JSON.stringify(latest)
+    if (!force && key === lastKey) return
+    lastKey = key
+    const prevScroll = panel.querySelector<HTMLElement>('.grove-downloads-list')?.scrollTop ?? 0
+    const active = deepActiveElement() as HTMLElement | null
+    const focusKey = active && panel.contains(active) ? active.dataset.focusKey : undefined
     panel.replaceChildren(...content(latest))
+    const list = panel.querySelector<HTMLElement>('.grove-downloads-list')
+    if (list) list.scrollTop = prevScroll
+    if (focusKey) panel.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus()
   }
   window.addEventListener(TOGGLE, () => {
     if (panel) return close()
@@ -67,11 +100,11 @@ export function showDownloads(main: () => HTMLElement | null): void {
     if (!host) return
     panel = el('div', 'grove-downloads')
     panel.setAttribute('role', 'dialog')
-    panel.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') close()
-    })
+    panel.setAttribute('aria-label', 'Downloads')
+    window.addEventListener('keydown', onWindowKey, true)
+    window.addEventListener('blur', onBlur)
     host.append(panel)
-    render()
+    render(true)
   })
   // A click anywhere else closes it.
   document.addEventListener(
@@ -95,6 +128,8 @@ function content(downloads: DownloadView[]): HTMLElement[] {
   head.append(el('span', 'grove-downloads-title', 'Downloads'))
   if (downloads.some((d) => d.state !== 'in_progress')) {
     const clear = el('button', 'grove-downloads-clear', 'Clear')
+    clear.type = 'button'
+    clear.dataset.focusKey = 'clear'
     clear.title = 'Take finished downloads off the list (the files stay)'
     clear.addEventListener('click', () => send({ type: 'clearDownloads' }))
     head.append(clear)
@@ -128,15 +163,19 @@ function row(d: DownloadView): HTMLElement {
   if (d.state === 'in_progress') {
     const bar = el('div', 'grove-download-bar')
     const fill = el('div', 'grove-download-fill')
-    fill.style.width = d.total ? `${Math.round((d.received / d.total) * 100)}%` : '30%'
-    bar.classList.toggle('indeterminate', !d.total)
+    const pct = d.total > 0 ? Math.max(0, Math.min(100, Math.round((d.received / d.total) * 100))) : 30
+    fill.style.width = `${pct}%`
+    bar.classList.toggle('indeterminate', !(d.total > 0))
     bar.append(fill)
     text.append(bar)
   }
   const actions = el('div', 'grove-download-actions')
   const button = (markup: string, title: string, action: DownloadAction): void => {
     const b = el('button', 'grove-download-action')
+    b.type = 'button'
     b.title = title
+    b.setAttribute('aria-label', `${title}: ${d.name}`)
+    b.dataset.focusKey = `${d.id}:${action}`
     b.append(svg(markup))
     b.addEventListener('click', act(action))
     actions.append(b)
@@ -154,7 +193,18 @@ function row(d: DownloadView): HTMLElement {
     button(icons.x, 'Remove from list', 'remove')
   }
   r.append(icon, text, actions)
-  if (done && !gone) r.addEventListener('click', act('open'))
+  if (done && !gone) {
+    r.tabIndex = 0
+    r.setAttribute('role', 'button')
+    r.dataset.focusKey = `${d.id}:open`
+    r.addEventListener('click', act('open'))
+    r.addEventListener('keydown', (e) => {
+      if (e.target === r && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault()
+        send({ type: 'download', id: d.id, action: 'open' })
+      }
+    })
+  }
   return r
 }
 
@@ -169,12 +219,13 @@ function reason(error: string): string {
   return error.replace(/^(FILE|NETWORK|SERVER|USER|CRASH)_/, '').toLowerCase().replace(/_/g, ' ')
 }
 
-function size(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
+export function size(bytes: number): string {
+  const b = Math.max(0, bytes)
+  if (b < 1024) return `${Math.round(b)} B`
   const units = ['KB', 'MB', 'GB', 'TB']
-  let n = bytes / 1024
+  let n = b / 1024
   let u = 0
-  while (n >= 1000 && u < units.length - 1) {
+  while (n >= 1024 && u < units.length - 1) {
     n /= 1024
     u++
   }

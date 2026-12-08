@@ -24,7 +24,7 @@ import { showSplitView } from './split'
 import { showStoreOffers } from './webstore'
 import { showTranslateButton } from './translate'
 import { suggestFromHistory } from './suggestions'
-import { closeAfterEnter, closeUrlBar, openUrlBarOnNewTab, watchUrlBarPlace } from './urlbar'
+import { closeAfterEnter, closeUrlBar, isMatchPick, openUrlBarOnNewTab, watchUrlBarPlace } from './urlbar'
 import { handleKeys } from './keys'
 import { send } from './host-client'
 import './sidebar'
@@ -91,22 +91,36 @@ if (!window.__grove) {
 // handle and compact mode's edge in the window's grid, as soon as Webium's app has rendered them,
 // and again if a re-render ever drops them.
 function keepSidebarMounted(): void {
+  let sidebar: HTMLElement | undefined
   let resizer: HTMLElement | undefined
   let edge: HTMLElement | undefined
   let toggle: HTMLElement | undefined
   let appMenu: HTMLElement | undefined
+  let extensionsMounted = false
   const anchored = new WeakSet<Element>()
   // On macOS with the sidebar hidden, a strip above the page for the
   // window's buttons, which stay at the top left (app.css).
   const titlebar = document.createElement('div')
   titlebar.className = 'grove-titlebar'
   const mount = (): boolean => {
+    if (
+      sidebar?.isConnected &&
+      resizer?.isConnected &&
+      edge?.isConnected &&
+      titlebar.isConnected &&
+      toggle?.isConnected &&
+      appMenu?.isConnected &&
+      extensionsMounted
+    ) {
+      return true
+    }
     const app = document.querySelector<HTMLElement>('webui-browser-app')
     const root = app?.shadowRoot
     const slot = root?.querySelector('.tabstripDiv')
     const grid = root?.querySelector('#rootContainer')
     if (!app || !root || !slot || !grid) return false
-    if (!slot.querySelector('grove-sidebar')) slot.append(document.createElement('grove-sidebar'))
+    sidebar ??= slot.querySelector<HTMLElement>('grove-sidebar') ?? document.createElement('grove-sidebar')
+    if (sidebar.parentNode !== slot) slot.append(sidebar)
     resizer ??= sidebarResizer(app)
     if (resizer.parentNode !== grid) grid.append(resizer)
     edge ??= compactMode(app)
@@ -127,6 +141,7 @@ function keepSidebarMounted(): void {
     if (box && extensions && extensions.parentNode !== box) box.append(extensions)
     if (extensions?.shadowRoot?.querySelector('#extensionsMenuButton') && !anchored.has(extensions)) {
       anchored.add(extensions)
+      extensionsMounted = true
       void anchorExtensionsBar(extensions)
     }
     return true
@@ -149,7 +164,7 @@ function keepSidebarMounted(): void {
     root.addEventListener('focusout', () => setTimeout(urlBarOpen, 0))
     new MutationObserver(() => mount()).observe(root, { childList: true, subtree: true })
     // Grove's bundled Chromium keeps Webium's app hidden until this
-    // (scripts/webium-pak.mjs), so its own UI never shows first.
+    // (scripts/webium-pak.ts), so its own UI never shows first.
     document.documentElement.classList.add('grove')
   }
   wait()
@@ -167,7 +182,7 @@ function closeUrlBarAfterUse(): void {
     else if (e.key === 'Enter') closeAfterEnter()
   })
   document.addEventListener('click', (e) => {
-    if (inUrlBar(e) && e.composedPath().some((n) => n instanceof Element && n.tagName === 'CR-SEARCHBOX-MATCH')) {
+    if (inUrlBar(e) && isMatchPick(e)) {
       setTimeout(closeUrlBar, 0)
     }
   })

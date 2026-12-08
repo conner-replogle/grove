@@ -127,17 +127,6 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   white-space: nowrap;
   color: color-mix(in srgb, currentColor 70%, transparent);
 }
-.workspace-indicator .actions {
-  width: 26px;
-  height: 26px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  opacity: 0;
-  transition: opacity 0.1s;
-}
-.workspace-indicator:hover .actions { opacity: 1; }
-.workspace-indicator .actions:hover { background: var(--tab-background-color-hover); }
 
 /* ---- Tab rows (and rows that look like them) ---- */
 
@@ -331,11 +320,16 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .foot .tbtn:hover { background: var(--toolbarbutton-background-color-hover); }
 .workspace-switcher {
   flex: 1;
+  min-width: 0;
   display: flex;
   justify-content: center;
   gap: 0.5ch;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-behavior: smooth;
 }
 .workspace-switcher button {
+  flex: none;
   width: 30px;
   height: 30px;
   border-radius: var(--radius-button);
@@ -359,6 +353,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   border: 2px solid color-mix(in srgb, currentColor 20%, transparent);
   border-top-color: currentColor;
   border-radius: 50%;
+  corner-shape: round;
   animation: spin 0.8s linear infinite;
   box-sizing: border-box;
 }
@@ -514,7 +509,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   outline: 0.5px solid light-dark(rgba(0, 0, 0, 0.2), rgb(75, 75, 75));
 }
 .ws-editor-title { font-weight: 600; font-size: 12px; opacity: 0.7; }
-.ws-editor input {
+.ws-editor input:not([type='color']) {
   font: inherit;
   color: inherit;
   height: 30px;
@@ -524,7 +519,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   outline: 1px solid transparent;
   background: var(--zen-toolbar-element-bg);
 }
-.ws-editor input:focus { outline-color: var(--ws-color); }
+.ws-editor input:not([type='color']):focus { outline-color: var(--ws-color); }
 .ws-editor .ws-name { font-weight: 600; }
 .ws-icons {
   display: grid;
@@ -541,17 +536,19 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 }
 .ws-icons button:hover { background: var(--tab-background-color-hover); }
 .ws-icons button.selected { color: var(--ws-color); background: color-mix(in srgb, var(--ws-color) 20%, transparent); }
-.ws-colors { display: flex; justify-content: space-between; }
-.ws-colors button { width: 20px; height: 20px; border-radius: 50%; background: var(--swatch); }
+.ws-colors { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-start; }
+.ws-colors button { flex: none; width: 20px; height: 20px; border-radius: 50%; corner-shape: round; background: var(--swatch); }
 .ws-colors button.selected { outline: 2px solid var(--swatch); outline-offset: 2px; }
 /* The custom color: a rainbow until one is picked. */
 .ws-custom-color {
+  flex: none;
   appearance: none;
   width: 20px;
   height: 20px;
   padding: 0;
   border: 0;
   border-radius: 50%;
+  corner-shape: round;
   cursor: pointer;
   background: var(--swatch, conic-gradient(red, yellow, lime, cyan, blue, magenta, red));
 }
@@ -561,7 +558,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .ws-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .ws-actions button { padding: 5px 12px; border-radius: 8px; font-weight: 600; }
 .ws-cancel:hover { background: var(--tab-background-color-hover); }
-.ws-save { background: var(--ws-color); color: white; }
+.ws-save { background: var(--ws-color); color: contrast-color(var(--ws-color)); }
 .ws-save:hover { filter: brightness(1.1); }
 
 /* Selected here, but showing in another window. */
@@ -577,6 +574,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   position: absolute;
   inset: 1px;
   border-radius: 50%;
+  corner-shape: round;
   background: conic-gradient(
     var(--zen-primary-color) calc(var(--progress) * 360deg),
     color-mix(in srgb, currentColor 18%, transparent) 0
@@ -611,7 +609,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   background: var(--zen-toolbar-element-bg-hover);
   cursor: pointer;
 }
-.update-actions button.primary { color: white; background: var(--zen-primary-color); }
+.update-actions button.primary { color: contrast-color(var(--zen-primary-color)); background: var(--zen-primary-color); }
 .update-actions button:hover { filter: brightness(1.08); }
 
 /* ---- A blank window (Zen's): a pill for its name, and Move to ---- */
@@ -620,6 +618,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .workspace-indicator.blank .pill {
   padding: 2px 8px;
   border-radius: 999px;
+  corner-shape: round;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.02em;

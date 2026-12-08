@@ -7,7 +7,7 @@
 # Run it again to reinstall; Grove also updates itself.
 #
 #   $env:GROVE_VERSION = '0.2.0'       a release other than the latest
-#   $env:GROVE_BUNDLE = '<file>'       install a bundle on disk (scripts/bundle.mjs)
+#   $env:GROVE_BUNDLE = '<file>'       install a bundle on disk (scripts/bundle.ts)
 #   $env:GROVE_INSTALL_DIR = '<dir>'   install somewhere else
 #   $env:GROVE_REPO = 'owner/name'     another repository (default conner-replogle/grove)
 & {

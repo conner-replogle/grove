@@ -39,10 +39,10 @@ export function toggleSidebar(): void {
   setHidden(!sidebarHidden())
 }
 
-// While the keyboard is in the hidden sidebar (Alt+S, a tab's menu), it
-// stays out over the page, as it does under the pointer.
-export function holdSidebarOut(on: boolean): void {
-  dispatchEvent(new CustomEvent('grove-sidebar-hold', { detail: on }))
+// While the keyboard, a drag, a menu or an editor is open in the hidden
+// sidebar, it stays out over the page, as it does under the pointer.
+export function holdSidebarOut(on: boolean, key = 'nav'): void {
+  dispatchEvent(new CustomEvent('grove-sidebar-hold', { detail: { on, key } }))
 }
 
 // The button at the start of the sidebar's top row, where Zen has it:
@@ -74,8 +74,17 @@ export function compactMode(app: HTMLElement): HTMLElement {
     app.classList.toggle('grove-peek', on)
   }
   const apply = (): void => {
-    app.classList.toggle('grove-compact', sidebarHidden())
+    const hidden = sidebarHidden()
+    app.classList.toggle('grove-compact', hidden)
     peek(false)
+    if (hidden) {
+      const box = app.shadowRoot?.querySelector<HTMLElement>('#topContainer')
+      if (box?.matches(':focus-within')) {
+        let el: Element | null = document.activeElement
+        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
+        if (el instanceof HTMLElement) el.blur()
+      }
+    }
     dispatchEvent(new Event('grove-sidebar-hidden'))
   }
   listeners.add(apply)
@@ -99,20 +108,24 @@ export function compactMode(app: HTMLElement): HTMLElement {
     const box = sidebar()
     return path.includes(edge) || (!!box && path.includes(box))
   }
-  // Out while the keyboard is in it (holdSidebarOut).
-  let held = false
+  // Out while held by keyboard nav, drag, menu, or workspace editor.
+  const holds = new Set<string>()
   addEventListener('grove-sidebar-hold', (e) => {
-    held = (e as CustomEvent<boolean>).detail
-    if (held && app.classList.contains('grove-compact')) peek(true)
-    else if (!held) hideLater()
+    const detail = (e as CustomEvent<boolean | { on: boolean; key?: string }>).detail
+    const on = typeof detail === 'boolean' ? detail : !!detail?.on
+    const key = typeof detail === 'boolean' ? 'nav' : (detail?.key ?? 'nav')
+    if (on) holds.add(key)
+    else holds.delete(key)
+    if (holds.size > 0 && app.classList.contains('grove-compact')) peek(true)
+    else if (holds.size === 0) hideLater()
   })
   // Goes once the pointer is off it, but not while its URL bar is open.
   const hideLater = (): void => {
-    if (!app.classList.contains('grove-peek') || held) return
+    if (!app.classList.contains('grove-peek') || holds.size > 0) return
     clearTimeout(leave)
     leave = setTimeout(() => {
       leave = undefined
-      if (inside || held || sidebar()?.matches(':has(#address:focus-within)')) return
+      if (inside || holds.size > 0 || sidebar()?.matches(':has(#address:focus-within)')) return
       peek(false)
     }, KEEP_MS)
   }

@@ -3,6 +3,7 @@
 
 .grove-app-menu-item:focus-visible,
 .grove-app-menu-item:focus { outline: none; background: var(--toolbarbutton-background-color-hover); }
+.grove-app-menu-step:focus-visible { outline: 2px solid var(--zen-primary-color, Highlight); outline-offset: -2px; }
 
 .grove-tab-search-backdrop,
 .grove-keys-backdrop {
@@ -94,6 +95,8 @@
 .grove-keys-head { display: flex; align-items: center; margin-bottom: 8px; }
 .grove-keys-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 600; }
 .grove-keys-close {
+  display: grid;
+  place-items: center;
   width: 28px;
   height: 28px;
   padding: 5px;
@@ -101,7 +104,9 @@
   border-radius: 7px;
   color: inherit;
   background: transparent;
+  cursor: pointer;
 }
+.grove-keys-close svg { width: 16px; height: 16px; }
 .grove-keys-close:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
 .grove-keys-columns { columns: 2 380px; column-gap: 32px; }
 .grove-keys-section { break-inside: avoid; margin: 10px 0 14px; }
@@ -144,6 +149,7 @@
   font: inherit;
   color: inherit;
   background: transparent;
+  cursor: pointer;
 }
 .grove-keys-link:hover,
 .grove-keys-link:focus-visible { background: color-mix(in srgb, currentColor 9%, transparent); outline: none; }

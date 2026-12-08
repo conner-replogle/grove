@@ -6,10 +6,10 @@ import type { EntryView, WindowState } from '../shared/protocol.ts'
 import { tabOrder } from '../shared/keys.ts'
 import { toggleSidebar } from './compact'
 import { latestState, onKey, send, subscribe } from './host-client'
-import { showKeyHelp } from './key-help'
-import { openSettings } from './settings'
-import { openTabSearch } from './tab-search'
-import { focusUrlBarFromKeyboard } from './urlbar'
+import { closeKeyHelp, showKeyHelp } from './key-help'
+import { closeSettings, openSettings } from './settings'
+import { closeTabSearch, openTabSearch } from './tab-search'
+import { closeUrlBar, focusUrlBarFromKeyboard } from './urlbar'
 
 // What the sidebar does for keys (src/sidebar.ts).
 export interface SidebarKeys {
@@ -70,6 +70,13 @@ function run(command: string, s: WindowState): void {
     return
   }
 
+  const dismissOverlays = (except?: 'tab-search' | 'settings' | 'keys-help'): void => {
+    closeUrlBar(false)
+    if (except !== 'tab-search') closeTabSearch(false)
+    if (except !== 'settings') closeSettings(false)
+    if (except !== 'keys-help') closeKeyHelp(false)
+  }
+
   switch (command) {
     case 'tab-last':
       return go(order.at(-1))
@@ -80,8 +87,9 @@ function run(command: string, s: WindowState): void {
     case 'tab-prev-page':
       return step(-1)
     case 'tab-recent':
-      return go(order.find((e) => e.id === recent.slice(1).find((id) => order.some((o) => o.id === id))))
+      return go(order.find((e) => e.id === recent.find((id) => id !== s.activeEntryId && order.some((o) => o.id === id))))
     case 'tab-search':
+      dismissOverlays('tab-search')
       return openTabSearch(s, recent)
     case 'tab-move-up':
     case 'tab-move-down':
@@ -98,6 +106,7 @@ function run(command: string, s: WindowState): void {
       if (active?.live && !s.private) send({ type: 'unload', entryId: active.id })
       return
     case 'tab-menu':
+      dismissOverlays()
       return sidebar()?.openTabMenu()
     case 'clear-tabs':
       return send({ type: 'clearTabs' })
@@ -108,19 +117,27 @@ function run(command: string, s: WindowState): void {
       return send({ type: 'switchWorkspace', workspaceId: workspaces[(wsAt + by + workspaces.length) % workspaces.length].id })
     }
     case 'workspace-menu':
+      dismissOverlays()
       return sidebar()?.openWorkspaceMenu()
     case 'focus-urlbar':
     case 'focus-urlbar-alt':
+      closeTabSearch(false)
+      closeSettings(false)
+      closeKeyHelp(false)
       return focusUrlBarFromKeyboard()
     case 'focus-sidebar':
+      dismissOverlays()
       return sidebar()?.focusList()
     case 'toggle-sidebar':
       return toggleSidebar()
     case 'app-menu':
+      dismissOverlays()
       return void dispatchEvent(new Event('grove-app-menu-open'))
     case 'settings':
+      dismissOverlays('settings')
       return openSettings(true)
     case 'keys-help':
+      dismissOverlays('keys-help')
       return showKeyHelp()
   }
 }
@@ -171,8 +188,18 @@ function moveTab(s: WindowState, e: EntryView, by: -1 | 1): void {
     return move(blocks[blockAt + 1]?.[0]?.id)
   }
   if (by < 0) {
-    if (blockAt > 0) move(blocks[blockAt - 1][0].id)
+    if (blockAt > 0) {
+      const prev = blocks[blockAt - 1]
+      const prevGroup = prev[0]?.groupId
+      if (prevGroup) move(undefined, prevGroup)
+      else move(prev[0].id)
+    }
     return
   }
-  if (blockAt < blocks.length - 1) move(blocks[blockAt + 2]?.[0]?.id)
+  if (blockAt < blocks.length - 1) {
+    const next = blocks[blockAt + 1]
+    const nextGroup = next[0]?.groupId
+    if (nextGroup) move(next[0].id, nextGroup)
+    else move(blocks[blockAt + 2]?.[0]?.id)
+  }
 }

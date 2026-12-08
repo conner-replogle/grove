@@ -49,12 +49,12 @@ describe('Updater', () => {
 
   const app = (version: string, installed = true): string => {
     const d = join(dir, 'grove-ui')
-    for (const sub of ['launcher', 'dist', 'host', 'extension']) mkdirSync(join(d, sub), { recursive: true })
+    for (const sub of ['launcher', 'dist/extension', 'host']) mkdirSync(join(d, sub), { recursive: true })
     writeFileSync(join(d, 'package.json'), JSON.stringify({ version }))
-    writeFileSync(join(d, 'launcher/grove.mjs'), `// ${version}`)
+    writeFileSync(join(d, 'launcher/grove.ts'), `// ${version}`)
     writeFileSync(join(d, 'dist/grove-ui.js'), '')
     writeFileSync(join(d, 'host/host.ts'), '')
-    writeFileSync(join(d, 'extension/manifest.json'), '{}')
+    writeFileSync(join(d, 'dist/extension/manifest.json'), '{}')
     if (installed) writeFileSync(join(d, '.installed'), 'test')
     return d
   }
@@ -63,13 +63,13 @@ describe('Updater', () => {
     dir = mkdtempSync(join(tmpdir(), 'grove-updates-'))
     // The release's contents: version 0.2.0.
     const src = join(dir, 'src')
-    for (const sub of ['launcher', 'dist', 'host', 'extension']) mkdirSync(join(src, sub), { recursive: true })
+    for (const sub of ['launcher', 'dist/extension', 'host']) mkdirSync(join(src, sub), { recursive: true })
     writeFileSync(join(src, 'package.json'), JSON.stringify({ version: '0.2.0' }))
-    writeFileSync(join(src, 'launcher/grove.mjs'), '// 0.2.0')
+    writeFileSync(join(src, 'launcher/grove.ts'), '// 0.2.0')
     writeFileSync(join(src, 'dist/grove-ui.js'), '')
     writeFileSync(join(src, 'host/host.ts'), '')
-    writeFileSync(join(src, 'extension/manifest.json'), '{}')
-    execFileSync('tar', ['-czf', join(dir, 'r.tgz'), '-C', src, 'launcher', 'dist', 'host', 'extension', 'package.json'])
+    writeFileSync(join(src, 'dist/extension/manifest.json'), '{}')
+    execFileSync('tar', ['-czf', join(dir, 'r.tgz'), '-C', src, 'launcher', 'dist', 'host', 'package.json'])
     tarball = readFileSync(join(dir, 'r.tgz'))
     server = createServer((req, res) => {
       if (req.url === '/repos/o/r/releases/latest') {
@@ -107,9 +107,9 @@ describe('Updater', () => {
     expect(u.status()).toMatchObject({ state: 'available', version: '0.2.0', current: '0.1.0', installed: true })
     await u.install()
     expect(u.status().state).toBe('ready')
-    expect(readFileSync(join(appDir, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.2.0')
+    expect(readFileSync(join(appDir, 'launcher/grove.ts'), 'utf8')).toBe('// 0.2.0')
     expect(existsSync(join(appDir, '.installed'))).toBe(true)
-    expect(readFileSync(join(`${appDir}.old`, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.1.0')
+    expect(readFileSync(join(`${appDir}.old`, 'launcher/grove.ts'), 'utf8')).toBe('// 0.1.0')
   })
 
   it('stays quiet when up to date or there are no releases', async () => {
@@ -132,7 +132,7 @@ describe('Updater', () => {
     await u.check()
     await u.install()
     expect(u.status().state).toBe('error')
-    expect(readFileSync(join(dir, 'grove-ui/launcher/grove.mjs'), 'utf8')).toBe('// 0.1.0')
+    expect(readFileSync(join(dir, 'grove-ui/launcher/grove.ts'), 'utf8')).toBe('// 0.1.0')
   })
 
   it('says when it last looked, and why it couldn’t', async () => {
@@ -154,7 +154,7 @@ describe('Updater', () => {
     await u.check()
     await u.install()
     expect(u.status()).toMatchObject({ state: 'error', error: expect.stringContaining('SHA256SUMS') })
-    expect(readFileSync(join(appDir, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.1.0')
+    expect(readFileSync(join(appDir, 'launcher/grove.ts'), 'utf8')).toBe('// 0.1.0')
   })
 
   it("refuses a release that isn't signed, or signed with another key", async () => {
@@ -170,7 +170,7 @@ describe('Updater', () => {
     await forged.check()
     await forged.install()
     expect(forged.status()).toMatchObject({ state: 'error', error: expect.stringContaining('signature') })
-    expect(readFileSync(join(appDir, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.1.0')
+    expect(readFileSync(join(appDir, 'launcher/grove.ts'), 'utf8')).toBe('// 0.1.0')
   })
 
   it("doesn't offer a version the start script rolled back from", async () => {
@@ -212,7 +212,7 @@ describe('Updater', () => {
       expect(u.status().state).toBe('ready')
       expect(JSON.parse(readFileSync(join(`${b}.new`, 'bundle.json'), 'utf8')).chromium).toBe('155')
       // The app and the running bundle stay until the start script swaps.
-      expect(readFileSync(join(appDir, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.1.0')
+      expect(readFileSync(join(appDir, 'launcher/grove.ts'), 'utf8')).toBe('// 0.1.0')
       expect(JSON.parse(readFileSync(join(b, 'bundle.json'), 'utf8')).chromium).toBe('154')
     })
 
@@ -255,7 +255,7 @@ describe('Updater', () => {
       await u.check()
       await u.install()
       expect(u.status().state).toBe('ready')
-      expect(readFileSync(join(appDir, 'launcher/grove.mjs'), 'utf8')).toBe('// 0.2.0')
+      expect(readFileSync(join(appDir, 'launcher/grove.ts'), 'utf8')).toBe('// 0.2.0')
       expect(existsSync(`${b}.new`)).toBe(false)
     })
   })

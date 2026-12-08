@@ -54,7 +54,13 @@ async function admin(req: Request, env: Env, pathname: string): Promise<Response
       return Response.json(await invites(env).create(typeof body?.note === 'string' ? body.note : ''))
     }
   } else if (req.method === 'DELETE' && code) {
-    return (await invites(env).revoke(decodeURIComponent(code)))
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(code)
+    } catch {
+      return new Response('bad invite code\n', { status: 400 })
+    }
+    return (await invites(env).revoke(decoded))
       ? new Response(null, { status: 204 })
       : new Response('no unused invite with that code\n', { status: 404 })
   }
@@ -69,46 +75,88 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 export class SyncRoom extends DurableObject<Env> {
   private readonly room: Room
   private readonly store: RoomStore
+  private accountId?: string
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     const sql = ctx.storage.sql
     sql.exec('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)')
     sql.exec('CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, blob TEXT NOT NULL)')
+    const getMeta = (k: string) => sql.exec<{ v: string }>('SELECT v FROM meta WHERE k = ?', k).toArray()[0]?.v
+    const putMeta = (k: string, v: string) => void sql.exec('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', k, v)
+    let logBytesCache: number | undefined
     const store: RoomStore = {
-      get: (k) => sql.exec<{ v: string }>('SELECT v FROM meta WHERE k = ?', k).toArray()[0]?.v,
-      put: (k, v) => void sql.exec('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', k, v),
-      append: (blob) => sql.exec<{ seq: number }>('INSERT INTO log (blob) VALUES (?) RETURNING seq', blob).one().seq,
-      since: (seq) => sql.exec<{ seq: number; blob: string }>('SELECT seq, blob FROM log WHERE seq > ? ORDER BY seq', seq).toArray(),
-      dropThrough: (seq) => void sql.exec('DELETE FROM log WHERE seq <= ?', seq),
+      get: getMeta,
+      put: (k, v) => {
+        putMeta(k, v)
+        if (k === 'snapshot') putMeta('snapshotBytes', String(v.length))
+      },
+      append: (blob) => {
+        const seq = sql.exec<{ seq: number }>('INSERT INTO log (blob) VALUES (?) RETURNING seq', blob).one().seq
+        if (logBytesCache !== undefined) logBytesCache += blob.length
+        return seq
+      },
+      since: (seq) => sql.exec<{ seq: number; blob: string }>('SELECT seq, blob FROM log WHERE seq > ? ORDER BY seq', seq),
+      dropThrough: (seq) => {
+        sql.exec('DELETE FROM log WHERE seq <= ?', seq)
+        logBytesCache = undefined
+      },
       count: () => sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM log').one().n,
-      bytes: () => sql.exec<{ n: number | null }>('SELECT SUM(LENGTH(blob)) AS n FROM log').one().n ?? 0
+      bytes: () => {
+        if (logBytesCache === undefined) {
+          logBytesCache = sql.exec<{ n: number | null }>('SELECT SUM(LENGTH(blob)) AS n FROM log').one().n ?? 0
+        }
+        return logBytesCache
+      },
+      snapshotBytes: () => {
+        const cached = getMeta('snapshotBytes')
+        if (cached !== undefined) return Number(cached)
+        return sql.exec<{ n: number | null }>("SELECT LENGTH(v) AS n FROM meta WHERE k = 'snapshot'").toArray()[0]?.n ?? 0
+      }
     }
     this.store = store
     const open = env.OPEN_SIGNUP === 'true'
     this.room = new Room(store, {
-      redeem: open ? undefined : async (code) => invites(env).redeem(code, store.get('account') ?? '')
+      redeem: open
+        ? undefined
+        : async (code) => {
+            const account = this.accountId ?? store.get('account') ?? ''
+            const ok = await invites(env).redeem(code, account)
+            if (ok && account && !store.get('account')) store.put('account', account)
+            return ok
+          }
     })
   }
 
   async fetch(req: Request): Promise<Response> {
-    // Which account this object is: invites are tied to it.
+    // Which account this object is: kept on the WebSocket attachment until auth succeeds.
     const account = ACCOUNT_PATH.exec(new URL(req.url).pathname)?.[1]
-    if (account && !this.store.get('account')) this.store.put('account', account)
+    if (account) this.accountId = account
     const { 0: client, 1: server } = new WebSocketPair()
     this.ctx.acceptWebSocket(server)
-    server.serializeAttachment({ authed: false })
+    server.serializeAttachment({ authed: false, account })
     return new Response(null, { status: 101, webSocket: client })
   }
 
   async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
+    const att = ws.deserializeAttachment() as { authed?: boolean; account?: string } | null
+    if (att?.account) this.accountId = att.account
     const text = typeof data === 'string' ? data : new TextDecoder().decode(data)
-    await this.room.message(peer(ws), text, this.ctx.getWebSockets().map(peer))
+    const self = peer(ws)
+    const peers = this.ctx.getWebSockets().map((w) => (w === ws ? self : peer(w)))
+    await this.room.message(self, text, peers)
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
     try {
-      ws.close(code, 'closing')
+      const safe = code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015 ? code : 1000
+      ws.close(safe, 'closing')
+    } catch {}
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1011, 'error')
     } catch {}
   }
 }
@@ -167,7 +215,8 @@ function peer(ws: WebSocket): Peer {
       return (ws.deserializeAttachment() as { authed?: boolean } | null)?.authed === true
     },
     set authed(v: boolean) {
-      ws.serializeAttachment({ authed: v })
+      const prev = (ws.deserializeAttachment() as { authed?: boolean; account?: string } | null) ?? {}
+      ws.serializeAttachment({ ...prev, authed: v })
     }
   }
 }

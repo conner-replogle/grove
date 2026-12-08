@@ -9,7 +9,7 @@
 # reinstall; Grove also updates itself.
 #
 #   GROVE_VERSION=0.2.0       a release other than the latest
-#   GROVE_BUNDLE=<file>       install a bundle on disk (scripts/bundle.mjs)
+#   GROVE_BUNDLE=<file>       install a bundle on disk (scripts/bundle.ts)
 #   GROVE_INSTALL_DIR=<dir>   install somewhere else
 #   GROVE_REPO=owner/name     another repository (default conner-replogle/grove)
 set -eu

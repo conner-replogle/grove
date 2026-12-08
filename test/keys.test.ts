@@ -63,4 +63,11 @@ describe('the key table', () => {
     expect(keyLabel('MacCtrl+3', true)).toBe('⌃3')
     expect(keyLabel('Alt+PageDown', false)).toBe('Alt+PgDn')
   })
+
+  it('handles empty shortcuts and literal + keys', () => {
+    expect(keyLabel('', false)).toBe('')
+    expect(keyLabel('', true)).toBe('')
+    expect(keyLabel('Ctrl++', false)).toBe('Ctrl++')
+    expect(keyLabel('Ctrl++', true)).toBe('⌘+')
+  })
 })

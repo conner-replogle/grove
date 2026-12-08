@@ -17,7 +17,8 @@ export const COLOR_HEX: Record<Color, string> = {
   gray: '#8e8e93'
 }
 
-export const colorHex = (c: WorkspaceColor): string => (c.startsWith('#') ? c : COLOR_HEX[c as Color])
+export const colorHex = (c: WorkspaceColor): string =>
+  c.startsWith('#') ? c : Object.hasOwn(COLOR_HEX, c) ? COLOR_HEX[c as Color] : COLOR_HEX.gray
 
 export interface WorkspaceFields {
   name: string
@@ -27,12 +28,23 @@ export interface WorkspaceFields {
 
 // A workspace's icon: one from the set, an emoji, or the default leaf.
 export function workspaceIcon(icon: string | undefined): Element {
-  const markup = WORKSPACE_ICONS[icon || 'leaf']
+  const key = icon || 'leaf'
+  const markup = Object.hasOwn(WORKSPACE_ICONS, key) ? WORKSPACE_ICONS[key] : undefined
   if (markup) return svg(markup)
   const span = document.createElement('span')
   span.className = 'emoji'
-  span.textContent = icon!
+  span.textContent = key
   return span
+}
+
+function firstGrapheme(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return ''
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    for (const part of seg.segment(trimmed)) return part.segment
+  }
+  return [...trimmed][0] ?? ''
 }
 
 export function workspaceEditor(
@@ -52,6 +64,7 @@ export function workspaceEditor(
   const name = document.createElement('input')
   name.className = 'ws-name'
   name.placeholder = defaults.name
+  name.setAttribute('aria-label', 'Workspace name')
   name.value = existing?.name ?? ''
   name.spellcheck = false
 
@@ -62,6 +75,7 @@ export function workspaceEditor(
     const b = document.createElement('button')
     b.type = 'button'
     b.title = key
+    b.setAttribute('aria-label', key)
     b.append(workspaceIcon(key))
     b.addEventListener('click', () => {
       icon = key
@@ -74,10 +88,13 @@ export function workspaceEditor(
   const emoji = document.createElement('input')
   emoji.className = 'ws-emoji'
   emoji.placeholder = 'or an emoji'
-  emoji.maxLength = 8
-  if (!WORKSPACE_ICONS[icon]) emoji.value = icon
+  emoji.setAttribute('aria-label', 'Custom emoji icon')
+  emoji.maxLength = 16
+  if (!Object.hasOwn(WORKSPACE_ICONS, icon)) emoji.value = icon
   emoji.addEventListener('input', () => {
-    icon = emoji.value.trim() || 'leaf'
+    const g = firstGrapheme(emoji.value)
+    if (g && emoji.value.trim() !== g) emoji.value = g
+    icon = g || 'leaf'
     paint()
   })
 
@@ -88,6 +105,7 @@ export function workspaceEditor(
     const b = document.createElement('button')
     b.type = 'button'
     b.title = c
+    b.setAttribute('aria-label', c)
     b.style.setProperty('--swatch', COLOR_HEX[c])
     b.addEventListener('click', () => {
       color = c
@@ -101,6 +119,7 @@ export function workspaceEditor(
   custom.type = 'color'
   custom.className = 'ws-custom-color'
   custom.title = 'Custom color'
+  custom.setAttribute('aria-label', 'Custom color')
   custom.addEventListener('input', () => {
     color = custom.value as WorkspaceColor
     paint()
@@ -128,13 +147,20 @@ export function workspaceEditor(
   panel.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault()
+      e.stopPropagation()
       done(undefined)
     }
   })
 
   function paint(): void {
-    for (const [key, b] of iconButtons) b.classList.toggle('selected', key === icon)
-    for (const [c, b] of colorButtons) b.classList.toggle('selected', c === color)
+    for (const [key, b] of iconButtons) {
+      b.classList.toggle('selected', key === icon)
+      b.setAttribute('aria-pressed', key === icon ? 'true' : 'false')
+    }
+    for (const [c, b] of colorButtons) {
+      b.classList.toggle('selected', c === color)
+      b.setAttribute('aria-pressed', c === color ? 'true' : 'false')
+    }
     const isCustom = color.startsWith('#')
     custom.classList.toggle('selected', isCustom)
     custom.value = colorHex(color)
@@ -142,6 +168,8 @@ export function workspaceEditor(
     panel.style.setProperty('--ws-color', colorHex(color))
   }
   paint()
-  requestAnimationFrame(() => name.focus())
+  requestAnimationFrame(() => {
+    if (panel.isConnected) name.focus()
+  })
   return panel
 }

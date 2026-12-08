@@ -37,7 +37,6 @@
   padding: 2.5px 0 0 !important;
   background: transparent !important;
 }
-#appMenuButton { order: -2; }
 /* On macOS the window's close/minimise/zoom buttons sit at the top left,
  * over this row; its first button starts past them. (Only the buttons'
  * row: the address bar below keeps the full width.) */
@@ -76,6 +75,9 @@
   position: fixed;
   z-index: 1002;
   min-width: 260px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   box-sizing: border-box;
   padding: 5px;
   border-radius: 12px;
@@ -250,9 +252,6 @@
   --cr-searchbox-icon-left-position: 22px;
   --cr-searchbox-icon-size-in-searchbox: 18px;
 }
-/* Webium's site-info button sits over the field's own icon; while typing
- * the field's search icon is the one that counts. */
-#addressBox:has(#address:focus-within) #locationIconButton { display: none; }
 #searchBar:has(#address:focus-within)::after {
   content: '';
   order: 10;
@@ -290,29 +289,13 @@
   opacity: 0.75;
   cursor: pointer;
 }
+#addressBox .grove-translate svg { width: 15px; height: 15px; }
 #addressBox .grove-translate[hidden] { display: none; }
 #addressBox .grove-translate:hover { opacity: 1; background: var(--zen-toolbar-element-bg-hover); }
 #addressBox .grove-translate[data-state='translated'] { opacity: 1; color: var(--zen-primary-color); }
-#addressBox .grove-translate[data-state='translating'] { animation: grove-translate-pulse 1s ease-in-out infinite; }
+#addressBox .grove-translate[data-state='translating'] { animation: grove-translate-pulse 1s ease-in-out infinite; cursor: default; }
 @keyframes grove-translate-pulse { 50% { opacity: 0.3; } }
 #addressBox:has(#address:focus-within) .grove-translate { display: none; }
-
-/* The site controls button (connection, permissions) sits at the right end
- * of the bar next to the extensions button, as Zen's page actions do,
- * rather than over the start of the field. */
-#locationIconButton {
-  position: static !important;
-  order: 1;
-  flex: none;
-  width: 26px;
-  min-width: 26px !important;
-  height: 26px !important;
-  border-radius: var(--radius-button) !important;
-  --cr-button-background-color: transparent;
-  --cr-button-hover-background-color: var(--toolbarbutton-background-color-hover);
-  background: transparent !important;
-  box-shadow: none !important;
-}
 
 .titlebarDiv {
   order: 2;
@@ -419,6 +402,7 @@ webui-browser-bookmark-bar { display: none !important; }
   transition: translate 0.15s ease, visibility 0.15s ease;
 }
 :host(.grove-compact.grove-peek) #topContainer {
+  z-index: 65;
   translate: 0;
   visibility: visible;
 }
@@ -439,7 +423,7 @@ webui-browser-bookmark-bar { display: none !important; }
   app-region: drag;
   -webkit-app-region: drag;
 }
-:host(.grove-mac) { --grove-titlebar-h: 30px; }
+:host(.grove-mac) { --grove-titlebar-h: 30px; --sidebar-w: 236px; }
 /* (Not under the sidebar while it floats over the page: its own empty
  * space moves the window then, and its top row's buttons stay buttons.) */
 :host(.grove-mac.grove-compact.grove-peek) .grove-titlebar { left: calc(var(--sep) + var(--sidebar-w)); }
@@ -470,6 +454,7 @@ webui-browser-bookmark-bar { display: none !important; }
  * sidebar's translate would carry the fixed panel off screen.) */
 :host(.grove-compact) #addressBox { visibility: visible; }
 :host(.grove-compact) #topContainer:has(#address:focus-within) {
+  z-index: 1000;
   translate: none;
   transition: none;
 }
@@ -516,7 +501,7 @@ webui-browser-bookmark-bar { display: none !important; }
   border-radius: 8px;
   font: inherit;
   font-weight: 600;
-  color: white;
+  color: contrast-color(var(--zen-primary-color));
   background: var(--zen-primary-color);
   cursor: pointer;
 }
@@ -529,6 +514,10 @@ webui-browser-bookmark-bar { display: none !important; }
   left: 10px;
   z-index: 60;
   width: 300px;
+  max-width: calc(100% - 20px);
+  max-height: calc(100% - 20px);
+  overflow-y: auto;
+  box-sizing: border-box;
   padding: 12px 14px 14px;
   border-radius: 12px;
   color: light-dark(#1f1f1f, #eeeeee);
@@ -543,17 +532,21 @@ webui-browser-bookmark-bar { display: none !important; }
 }
 .grove-permission-head {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  align-items: flex-start;
+  gap: 6px;
   margin-bottom: 10px;
+}
+.grove-permission-title {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
 }
 .grove-permission-site {
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
-.grove-permission-wants { flex: 1; white-space: nowrap; }
+.grove-permission-wants { white-space: nowrap; }
 .grove-permission-close {
   display: grid;
   place-items: center;
@@ -594,7 +587,7 @@ webui-browser-bookmark-bar { display: none !important; }
 }
 .grove-permission-block:hover { background: var(--zen-toolbar-element-bg-hover); }
 .grove-permission-allow {
-  color: white;
+  color: contrast-color(var(--zen-primary-color));
   background: var(--zen-primary-color);
 }
 .grove-permission-allow:hover { filter: brightness(1.08); }
@@ -632,8 +625,9 @@ webui-browser-bookmark-bar { display: none !important; }
   font-weight: 600;
   cursor: pointer;
 }
+.grove-store-pill button svg { width: 16px; height: 16px; flex: none; }
 .grove-store-main {
-  color: white;
+  color: contrast-color(var(--zen-primary-color));
   background: var(--zen-primary-color);
 }
 .grove-store-main:hover:not(:disabled) { filter: brightness(1.08); }
@@ -647,6 +641,10 @@ webui-browser-bookmark-bar { display: none !important; }
 .grove-store-remove:hover { background: var(--zen-toolbar-element-bg-hover); }
 .grove-store-card {
   width: 320px;
+  max-width: calc(100% - 28px);
+  max-height: calc(100% - 28px);
+  overflow-y: auto;
+  box-sizing: border-box;
   padding: 14px;
   border-radius: 12px;
 }
@@ -675,7 +673,7 @@ webui-browser-bookmark-bar { display: none !important; }
 }
 .grove-store-buttons .quiet { color: inherit; background: var(--zen-toolbar-element-bg); }
 .grove-store-buttons .quiet:hover { background: var(--zen-toolbar-element-bg-hover); }
-.grove-store-buttons .primary { color: white; background: var(--zen-primary-color); }
+.grove-store-buttons .primary { color: contrast-color(var(--zen-primary-color)); background: var(--zen-primary-color); }
 .grove-store-buttons .primary:hover { filter: brightness(1.08); }
 
 /* ---- A page that hasn't drawn yet (loading-cover.ts) ---- */
@@ -750,8 +748,9 @@ webui-browser-bookmark-bar { display: none !important; }
   position: fixed;
   z-index: 1002;
   width: 340px;
+  max-width: calc(100vw - 16px);
   box-sizing: border-box;
-  padding: 12px;
+  padding: 0;
   border-radius: 18px;
   border: 1px solid light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.1));
   color: var(--site-fg);
@@ -760,6 +759,13 @@ webui-browser-bookmark-bar { display: none !important; }
   font: 13px system-ui, sans-serif;
   animation: grove-site-in 0.12s ease-out;
   transform-origin: var(--arrow-x) top;
+}
+.grove-site-body {
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+  padding: 12px;
+  box-sizing: border-box;
+  border-radius: inherit;
 }
 @keyframes grove-site-in { from { opacity: 0; scale: 0.97; } }
 /* The arrow, pointing at the button. */

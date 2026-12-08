@@ -618,4 +618,56 @@ describe('invite-only server', () => {
     await room.message(p, JSON.stringify({ t: 'push', id: 999, blob: 'x' }), [p])
     expect(sent.at(-1)).toContain('full')
   })
+
+  it('answers ping with pong, ignores non-object JSON, and never echoes push to sender', async () => {
+    const room = new Room(new MemoryStore())
+    const sentA: string[] = []
+    const sentB: string[] = []
+    const a = peer(sentA)
+    const b = peer(sentB)
+    await room.message(a, hello('t'.repeat(43)), [a, b])
+    await room.message(b, hello('t'.repeat(43)), [a, b])
+    sentA.length = 0
+    sentB.length = 0
+    await room.message(a, 'null', [a, b])
+    expect(sentA.at(-1)).toContain('error')
+    await room.message(a, JSON.stringify({ t: 'ping' }), [a, b])
+    expect(sentA.at(-1)).toContain('pong')
+    sentA.length = 0
+    await room.message(a, JSON.stringify({ t: 'push', id: 1, blob: 'abc' }), [a, b])
+    expect(sentA).toHaveLength(1)
+    expect(JSON.parse(sentA[0])).toMatchObject({ t: 'ack', id: 1, seq: 1 })
+    expect(sentB).toEqual([JSON.stringify({ t: 'change', seq: 1, blob: 'abc' })])
+  })
+
+  it('keeps LWW monotonic over future-skewed stamps, keeps pinned on tombstones, and preserves oversize URLs locally', () => {
+    const records: Records = new Map()
+    const m = model({ Home: ['*pinned-tab', 'loose'] })
+    const home = m.workspaces[0]
+    const pin = home.entries[0]
+    const loose = home.entries[1]
+    // Seed a future-skewed title stamp on the pinned entry.
+    const clock = new Clock('devA', undefined, () => 10_000)
+    commit(records, m, () => clock.tick())
+    records.get(pin.id)!.f.title = ['Remote Future', `${(999_999).toString(36).padStart(10, '0')}-00000-devZ`]
+
+    // A local rename with an older wall clock must still produce a higher stamp and win.
+    const renamed = M.withWorkspace(m, home.id, (w) => M.updateEntry(w, pin.id, { title: 'Local Rename' }))
+    commit(records, renamed, () => clock.tick())
+    expect(records.get(pin.id)!.f.title[0]).toBe('Local Rename')
+
+    // Deleting a pinned entry keeps `pinned: true` on the tombstone for pinned-only devices.
+    const deletedPin = M.withWorkspace(renamed, home.id, (w) => M.closeEntry(w, pin.id))
+    commit(records, deletedPin, () => clock.tick())
+    expect(records.get(pin.id)!.f.alive[0]).toBe(false)
+    expect(records.get(pin.id)!.f.pinned?.[0]).toBe(true)
+
+    // An entry whose URL exceeds MAX_URL is kept alive locally and not tombstoned.
+    const longUrl = 'https://example.test/' + 'a'.repeat(MAX_URL + 50)
+    const withLong = M.withWorkspace(deletedPin, home.id, (w) => M.updateEntry(w, loose.id, { url: longUrl }))
+    commit(records, withLong, () => clock.tick())
+    expect(records.get(loose.id)!.f.alive?.[0]).toBe(true)
+    const mat = materialize(withLong, records)
+    expect(mat.workspaces[0].entries.some((e) => e.id === loose.id && e.url === longUrl)).toBe(true)
+  })
 })

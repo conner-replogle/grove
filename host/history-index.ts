@@ -25,9 +25,11 @@ export interface HistoryItem {
 interface Page {
   url: string
   title: string
-  host: string // lowercase, without "www."
+  host: string // lowercase hostname + optional :port, without "www."
   // The address as the URL bar shows it: no scheme, no "www.".
   bare: string
+  bareLower: string
+  titleLower: string
   visits: number
   typed: number
   last: number
@@ -35,6 +37,7 @@ interface Page {
 }
 
 const DAY = 86_400_000
+const MAX_PAGES = 100_000
 
 // Firefox's frecency buckets, roughly: recent visits count for more.
 function recency(last: number, now: number): number {
@@ -69,14 +72,19 @@ function parse(item: HistoryItem): Page | undefined {
     return undefined
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
-  const host = u.hostname.toLowerCase().replace(/^www\./, '')
+  const hostname = u.hostname.toLowerCase().replace(/^www\./, '')
   const port = u.port ? `:${u.port}` : ''
+  const host = `${hostname}${port}`
   const rest = `${u.pathname}${u.search}${u.hash}`
+  const bare = `${host}${rest}`
+  const title = item.title ?? ''
   return {
     url: item.url,
-    title: item.title ?? '',
+    title,
     host,
-    bare: `${host}${port}${rest}`,
+    bare,
+    bareLower: bare.toLowerCase(),
+    titleLower: title.toLowerCase(),
     visits: item.visitCount ?? 0,
     typed: item.typedCount ?? 0,
     last: item.lastVisitTime ?? 0,
@@ -99,7 +107,13 @@ export class HistoryIndex {
   // A visit (chrome.history.onVisited carries the page's new counts).
   visit(item: HistoryItem): void {
     const page = parse(item)
-    if (page) this.pages.set(page.url, page)
+    if (!page) return
+    if (this.pages.has(page.url)) this.pages.delete(page.url)
+    this.pages.set(page.url, page)
+    if (this.pages.size > MAX_PAGES) {
+      const oldest = this.pages.keys().next().value
+      if (oldest !== undefined) this.pages.delete(oldest)
+    }
   }
 
   remove(urls: string[]): void {
@@ -119,27 +133,29 @@ export class HistoryIndex {
     const autofill = /\s/.test(typed) ? undefined : this.autofill(typed, now)
     if (autofill) out.push(autofill)
 
+    const limit = max - out.length
+    if (limit <= 0) return out
+
     const words = typed.split(/\s+/).filter(Boolean)
-    // One row per address as shown: a page typed without a scheme is in
-    // history as http:// and, after its redirect, https://. The row takes
-    // the better score of the two and the https address.
-    const rows = new Map<string, { p: Page; score: number }>()
-    const filled = autofill && parse({ url: autofill.url })?.bare
+    const filledLower = autofill ? parse({ url: autofill.url })?.bareLower : undefined
+    const seen = new Set(out.map((s) => s.text.toLowerCase()))
+    // Keep only the top K matches (deduplicating http/https variants by bareLower).
+    const top: { p: Page; score: number }[] = []
     for (const p of this.pages.values()) {
-      if (p.bare === filled) continue
-      const hay = `${p.bare} ${p.title.toLowerCase()}`
-      if (!words.every((w) => hay.includes(w))) continue
-      const score = frecency(p, now) * (p.bare.startsWith(typed) || p.host.startsWith(typed) ? 4 : 1)
-      const row = rows.get(p.bare)
-      if (!row) rows.set(p.bare, { p, score })
-      else rows.set(p.bare, { p: row.p.scheme === 'https:' ? row.p : p, score: Math.max(row.score, score) })
+      if (p.bareLower === filledLower || seen.has(p.bareLower)) continue
+      let ok = true
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i]
+        if (!p.bareLower.includes(w) && !p.titleLower.includes(w)) {
+          ok = false
+          break
+        }
+      }
+      if (!ok) continue
+      const score = frecency(p, now) * (p.bareLower.startsWith(typed) || p.host.startsWith(typed) ? 4 : 1)
+      insertTop(top, p, score, limit)
     }
-    const ranked = [...rows.values()].sort((a, b) => b.score - a.score)
-    const seen = new Set(out.map((s) => s.text))
-    for (const { p } of ranked) {
-      if (out.length >= max) break
-      if (seen.has(p.bare)) continue
-      seen.add(p.bare)
+    for (const { p } of top) {
       out.push({ url: p.url, title: p.title, text: p.bare, autofill: false })
     }
     return out
@@ -148,17 +164,12 @@ export class HistoryIndex {
   // What an empty URL bar suggests: the most frecent pages, one row per
   // address as shown (the https copy of a page wins).
   recent(now = Date.now(), max = 6): HistorySuggestion[] {
-    const rows = new Map<string, { p: Page; score: number }>()
+    if (max <= 0) return []
+    const top: { p: Page; score: number }[] = []
     for (const p of this.pages.values()) {
-      const score = frecency(p, now)
-      const row = rows.get(p.bare)
-      if (!row) rows.set(p.bare, { p, score })
-      else rows.set(p.bare, { p: row.p.scheme === 'https:' ? row.p : p, score: Math.max(row.score, score) })
+      insertTop(top, p, frecency(p, now), max)
     }
-    return [...rows.values()]
-      .sort((a, b) => b.score - a.score)
-      .slice(0, max)
-      .map(({ p }) => ({ url: p.url, title: p.title, text: p.bare, autofill: false }))
+    return top.map(({ p }) => ({ url: p.url, title: p.title, text: p.bare, autofill: false }))
   }
 
   // The site to fill in, if the input starts a site's address the user
@@ -168,19 +179,32 @@ export class HistoryIndex {
     const slash = typed.indexOf('/')
     if (slash < 0) {
       // Sites (hosts) the input starts, by their pages' total frecency.
-      const hosts = new Map<string, { score: number; visits: number; typed: number; https: number; root?: Page; top?: Page }>()
+      const hosts = new Map<
+        string,
+        { score: number; visits: number; typed: number; https: number; root?: Page; rootScore: number; top?: Page; topScore: number }
+      >()
       for (const p of this.pages.values()) {
         if (!p.host.startsWith(typed)) continue
-        const h = hosts.get(p.host) ?? { score: 0, visits: 0, typed: 0, https: 0 }
-        h.score += frecency(p, now)
+        let h = hosts.get(p.host)
+        if (!h) {
+          h = { score: 0, visits: 0, typed: 0, https: 0, rootScore: -1, topScore: -1 }
+          hosts.set(p.host, h)
+        }
+        const f = frecency(p, now)
+        h.score += f
         h.visits += p.visits
         h.typed += p.typed
         if (p.scheme === 'https:') h.https += p.visits + 1
         else h.https -= p.visits + 1
-        const isRoot = p.bare === `${p.host}/` || p.bare === p.host
-        if (isRoot && (!h.root || frecency(p, now) > frecency(h.root, now))) h.root = p
-        if (!h.top || frecency(p, now) > frecency(h.top, now)) h.top = p
-        hosts.set(p.host, h)
+        const isRoot = p.bareLower === `${p.host}/` || p.bareLower === p.host
+        if (isRoot && (!h.root || f > h.rootScore)) {
+          h.root = p
+          h.rootScore = f
+        }
+        if (!h.top || f > h.topScore) {
+          h.top = p
+          h.topScore = f
+        }
       }
       let best: [string, typeof hosts extends Map<string, infer V> ? V : never] | undefined
       for (const entry of hosts) {
@@ -195,10 +219,44 @@ export class HistoryIndex {
     }
     // A page under a path the input starts.
     let best: Page | undefined
+    let bestScore = -1
     for (const p of this.pages.values()) {
-      if (!p.bare.startsWith(typed) || (p.visits < 2 && p.typed < 1)) continue
-      if (!best || frecency(p, now) > frecency(best, now)) best = p
+      if (!p.bareLower.startsWith(typed) || (p.visits < 2 && p.typed < 1)) continue
+      const f = frecency(p, now)
+      if (!best || f > bestScore) {
+        best = p
+        bestScore = f
+      }
     }
     return best && { url: best.url, title: best.title, text: best.bare, autofill: true }
   }
+}
+
+// Inserts (p, score) into a descending top-K list, deduplicating by bareLower
+// (preferring https:, then higher score, then non-empty title).
+function insertTop(top: { p: Page; score: number }[], p: Page, score: number, max: number): void {
+  const existing = top.findIndex((r) => r.p.bareLower === p.bareLower)
+  if (existing >= 0) {
+    const row = top[existing]
+    const bestScore = Math.max(row.score, score)
+    const keepNew =
+      p.scheme !== row.p.scheme
+        ? p.scheme === 'https:'
+        : score > row.score || (score === row.score && !row.p.title && !!p.title)
+    row.p = keepNew ? p : row.p
+    row.score = bestScore
+    let i = existing
+    while (i > 0 && top[i].score > top[i - 1].score) {
+      const tmp = top[i - 1]
+      top[i - 1] = top[i]
+      top[i] = tmp
+      i--
+    }
+    return
+  }
+  if (top.length >= max && score <= top[top.length - 1].score) return
+  let i = top.length
+  while (i > 0 && score > top[i - 1].score) i--
+  top.splice(i, 0, { p, score })
+  if (top.length > max) top.length = max
 }

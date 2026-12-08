@@ -14,12 +14,20 @@ export const syncCode = (c: SyncConfig): string => `${c.url}#${c.secret}`
 export function parseSyncCode(code: string): SyncConfig {
   const m = /^\s*(https?:\/\/\S+?)\/?(?:#|\s+)([A-Za-z0-9_-]{43})\s*$/.exec(code)
   if (!m) throw new Error('That isn’t a sync code. It looks like https://…#…')
-  return { url: m[1], secret: m[2] }
+  return { url: checkServer(m[1]), secret: m[2] }
 }
 
 export function checkServer(url: string): string {
   const u = url.trim().replace(/\/+$/, '')
-  if (!/^https?:\/\/[^\s/]+/.test(u)) throw new Error('Give the sync server as a URL, like https://sync.example.com')
+  let parsed: URL
+  try {
+    parsed = new URL(u)
+  } catch {
+    throw new Error('Give the sync server as a URL, like https://sync.example.com')
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error('Give the sync server as a URL, like https://sync.example.com')
+  }
   return u
 }
 
@@ -28,6 +36,7 @@ export class SyncManager {
   private config?: SyncConfig
   private busy?: SyncStatus['busy']
   private error?: string
+  private gen = 0
 
   private readonly profile: string
   private readonly host: SyncHost
@@ -81,7 +90,7 @@ export class SyncManager {
   }
 
   setScope(scope: Scope): void {
-    void this.client?.setScope(scope)
+    void this.client?.setScope(scope).catch((e: unknown) => this.log('sync:', e))
   }
 
   // A new sync account on `server` (the public one if none), with this
@@ -106,6 +115,8 @@ export class SyncManager {
   // Stops syncing here. The workspaces stay as they are; other devices
   // keep syncing.
   off(): void {
+    this.gen++
+    this.busy = undefined
     this.stopClient()
     removeSyncConfig(this.profile)
     this.error = undefined
@@ -114,19 +125,24 @@ export class SyncManager {
 
   private async attempt(kind: 'setup' | 'join', get: () => Promise<SyncConfig>): Promise<void> {
     if (this.busy) return
+    const myGen = ++this.gen
     this.busy = kind
     this.error = undefined
     this.changed()
     try {
       const config = await get()
+      if (this.gen !== myGen) return
       this.stopClient()
       writeSyncConfig(this.profile, config)
       await this.run(config)
     } catch (e) {
+      if (this.gen !== myGen) return
       this.error = e instanceof Error ? e.message : String(e)
     } finally {
-      this.busy = undefined
-      this.changed()
+      if (this.gen === myGen) {
+        this.busy = undefined
+        this.changed()
+      }
     }
   }
 

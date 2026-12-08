@@ -14,13 +14,21 @@
 // Updating replaces the CRX and raises the listed version: Chrome installs
 // it at its next start. Removing takes it off the list and turns it off
 // now; Chrome uninstalls a listed extension that's no longer listed.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import type { StoreOffer } from '../shared/protocol.ts'
 import { compareVersions } from './updates.ts'
 import { crxUrl, readCrx, unpackCrx } from './webstore.ts'
 
 const HOUR = 3_600_000
+const MAX_ICON_BYTES = 256 * 1024
+const VALID_ID = /^[a-p]{32}$/
+const isValidId = (id: string): boolean => VALID_ID.test(id)
+const within = (dir: string, target: string): boolean => {
+  const base = resolve(dir)
+  const root = base.endsWith(sep) ? base : base + sep
+  return resolve(target).startsWith(root)
+}
 
 interface Installed {
   name: string
@@ -66,10 +74,10 @@ export function displayName(manifest: Record<string, unknown>, dir: string): str
   if (!m) return name
   try {
     const locale = String(manifest.default_locale ?? 'en')
-    const messages = JSON.parse(readFileSync(join(dir, '_locales', locale, 'messages.json'), 'utf8')) as Record<
-      string,
-      { message?: string }
-    >
+    if (!/^[A-Za-z0-9_-]+$/.test(locale)) return name
+    const file = resolve(dir, '_locales', locale, 'messages.json')
+    if (!within(dir, file)) return name
+    const messages = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { message?: string }>
     const key = Object.keys(messages).find((k) => k.toLowerCase() === m[1].toLowerCase())
     return (key && messages[key].message) || name
   } catch {
@@ -80,14 +88,18 @@ export function displayName(manifest: Record<string, unknown>, dir: string): str
 // The manifest's biggest icon, as a data: URL the windows can show.
 function iconOf(manifest: Record<string, unknown>, dir: string): string | undefined {
   const icons = (manifest.icons ?? {}) as Record<string, string>
-  const best = Object.keys(icons).sort((a, b) => Number(b) - Number(a))[0]
-  const file = best && icons[best]
-  if (!file || !/\.png$/i.test(file)) return undefined
-  try {
-    return `data:image/png;base64,${readFileSync(join(dir, file)).toString('base64')}`
-  } catch {
-    return undefined
+  const keys = Object.keys(icons).sort((a, b) => Number(b) - Number(a))
+  for (const key of keys) {
+    const file = icons[key]
+    if (typeof file !== 'string' || !/\.png$/i.test(file)) continue
+    const target = resolve(dir, file)
+    if (!within(dir, target)) continue
+    try {
+      if (statSync(target).size > MAX_ICON_BYTES) continue
+      return `data:image/png;base64,${readFileSync(target).toString('base64')}`
+    } catch {}
   }
+  return undefined
 }
 
 export class StoreExtensions {
@@ -103,6 +115,8 @@ export class StoreExtensions {
   private readonly elsewhere = new Map<string, boolean>()
   // Removed this session: off, and gone once Chrome restarts.
   private readonly removed = new Set<string>()
+  private readonly inspectGen = new Map<string, number>()
+  private startupTimer?: ReturnType<typeof setTimeout>
   private timer?: ReturnType<typeof setInterval>
 
   constructor(o: ExtensionsOptions) {
@@ -115,16 +129,21 @@ export class StoreExtensions {
 
   // Checks for updates a few minutes after launch, then twice a day.
   start(): void {
-    setTimeout(() => void this.update(), 5 * 60_000)
+    this.stop()
+    this.startupTimer = setTimeout(() => void this.update(), 5 * 60_000)
     this.timer = setInterval(() => void this.update(), 12 * HOUR)
   }
 
   stop(): void {
+    clearTimeout(this.startupTimer)
+    this.startupTimer = undefined
     clearInterval(this.timer)
+    this.timer = undefined
   }
 
   // What a window on this extension's Web Store page offers.
   status(id: string): StoreOffer {
+    if (!isValidId(id)) return { id, state: 'available' }
     const offer = this.offers.get(id)
     if (offer) return offer
     const mine = this.list[id]
@@ -145,16 +164,25 @@ export class StoreExtensions {
 
   // Downloads and checks the extension, and asks the user (state 'confirm').
   async inspect(id: string): Promise<void> {
-    if (this.offers.get(id)?.state === 'checking') return
+    if (!isValidId(id)) return
+    const cur = this.offers.get(id)?.state
+    if (cur === 'checking' || cur === 'installing') return
+    const gen = (this.inspectGen.get(id) ?? 0) + 1
+    this.inspectGen.set(id, gen)
     this.set({ id, state: 'checking' })
     try {
       const raw = await this.get(crxUrl(id, this.o.chromeVersion()))
+      if (this.inspectGen.get(id) !== gen) return
       const crx = readCrx(raw)
       if (crx.id !== id) throw new Error(`Google sent ${crx.id}, not ${id}`)
       const dir = sessionDir(this.o.profile, id)
       const manifest = unpackCrx(crx, dir)
       const { key: _key, ...shown } = manifest
       const warnings = await this.o.warnings(JSON.stringify(shown)).catch(() => [])
+      if (this.inspectGen.get(id) !== gen) {
+        if (!this.list[id]) rmSync(dir, { recursive: true, force: true })
+        return
+      }
       this.staged.set(id, raw)
       this.set({
         id,
@@ -165,6 +193,7 @@ export class StoreExtensions {
         icon: iconOf(manifest, dir)
       })
     } catch (e) {
+      if (this.inspectGen.get(id) !== gen) return
       this.fail(id, e)
     }
   }
@@ -172,26 +201,37 @@ export class StoreExtensions {
   // Installs what inspect() staged: listed for Chrome to install at its next
   // start, and running from the unpacked copy until then.
   async install(id: string): Promise<void> {
+    if (!isValidId(id)) return
     const offer = this.offers.get(id)
     const raw = this.staged.get(id)
     if (offer?.state !== 'confirm' || !raw) return
     this.set({ ...offer, state: 'installing' })
     try {
+      const loaded = await this.o.load(sessionDir(this.o.profile, id))
+      if (loaded !== id) throw new Error(`Chrome loaded it as ${loaded}, not ${id}`)
       this.list[id] = { name: offer.name ?? id, version: offer.version ?? '' }
       this.writeExternal(id, raw, this.list[id].version)
       this.save()
-      const loaded = await this.o.load(sessionDir(this.o.profile, id))
-      if (loaded !== id) throw new Error(`Chrome loaded it as ${loaded}, not ${id}`)
       this.staged.delete(id)
       this.offers.delete(id)
       this.log(`installed extension ${offer.name} ${offer.version}`)
       this.o.onChange()
     } catch (e) {
+      if (this.list[id]) {
+        delete this.list[id]
+        try {
+          this.save()
+        } catch {}
+        rmSync(externalPath(this.o.profile, id), { force: true })
+        rmSync(crxPath(this.o.profile, id), { force: true })
+      }
       this.fail(id, e)
     }
   }
 
   cancel(id: string): void {
+    if (!isValidId(id)) return
+    this.inspectGen.set(id, (this.inspectGen.get(id) ?? 0) + 1)
     this.staged.delete(id)
     if (!this.list[id]) rmSync(sessionDir(this.o.profile, id), { recursive: true, force: true })
     this.offers.delete(id)
@@ -199,7 +239,7 @@ export class StoreExtensions {
   }
 
   async remove(id: string): Promise<void> {
-    if (!this.list[id]) return
+    if (!isValidId(id) || !this.list[id]) return
     this.removed.add(id)
     this.forget(id)
     await this.o.unload(id).catch((e: unknown) => this.log('unload', e))
@@ -207,6 +247,7 @@ export class StoreExtensions {
 
   // Stops listing an extension (removed here, or in chrome://extensions).
   forget(id: string): void {
+    if (!isValidId(id)) return
     this.elsewhere.delete(id)
     if (!this.list[id]) return
     delete this.list[id]
@@ -232,9 +273,11 @@ export class StoreExtensions {
       return this.log('extension update check:', (e as Error).message)
     }
     for (const [id, version, codebase] of parseUpdates(xml)) {
-      if (!this.list[id] || compareVersions(version, this.list[id].version) <= 0) continue
+      if (!isValidId(id) || !this.list[id] || compareVersions(version, this.list[id].version) <= 0) continue
+      if (!codebase.startsWith('https://')) continue
       try {
         const raw = await this.get(codebase)
+        if (!this.list[id]) continue
         const crx = readCrx(raw)
         if (crx.id !== id) throw new Error(`the update is ${crx.id}, not ${id}`)
         this.writeExternal(id, raw, version)
@@ -249,10 +292,14 @@ export class StoreExtensions {
 
   private writeExternal(id: string, crx: Buffer, version: string): void {
     mkdirSync(storeDir(this.o.profile), { recursive: true })
-    writeFileSync(crxPath(this.o.profile, id), crx)
+    const crxTmp = `${crxPath(this.o.profile, id)}.tmp`
+    writeFileSync(crxTmp, crx)
+    renameSync(crxTmp, crxPath(this.o.profile, id))
     mkdirSync(join(this.o.profile, 'External Extensions'), { recursive: true })
     const entry = { external_crx: crxPath(this.o.profile, id), external_version: version }
-    writeFileSync(externalPath(this.o.profile, id), JSON.stringify(entry, null, 1) + '\n')
+    const extTmp = `${externalPath(this.o.profile, id)}.tmp`
+    writeFileSync(extTmp, JSON.stringify(entry, null, 1) + '\n')
+    renameSync(extTmp, externalPath(this.o.profile, id))
   }
 
   // Chrome forgets the unpacked copies DevTools loaded once it restarts.
@@ -284,7 +331,10 @@ export class StoreExtensions {
   }
 
   private save(): void {
-    writeFileSync(listPath(this.o.profile), JSON.stringify(this.list, null, 1) + '\n')
+    const path = listPath(this.o.profile)
+    const tmp = `${path}.tmp`
+    writeFileSync(tmp, JSON.stringify(this.list, null, 1) + '\n')
+    renameSync(tmp, path)
   }
 }
 

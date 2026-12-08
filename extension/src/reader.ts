@@ -12,8 +12,7 @@
     open.dispatchEvent(new Event('grove-reader-close'))
     return false
   }
-  // eslint-disable-next-line no-undef
-  const article = new Readability(document.cloneNode(true)).parse()
+  const article = new Readability(document.cloneNode(true) as Document).parse()
   if (!article?.content) return null
 
   const host = document.createElement('div')
@@ -73,26 +72,107 @@
   byline.textContent = article.byline || ''
   const content = document.createElement('div')
   content.id = 'gr-body'
-  // Readability's article, as it cleaned it: the page's own markup, without
-  // its scripts.
-  content.innerHTML = article.content
+  // Sanitize Readability's HTML via DOMParser with a strict element/attribute allowlist
+  // so inline event handlers or javascript: URIs can never execute.
+  const ALLOWED_TAGS = new Set([
+    'A', 'ABBR', 'ARTICLE', 'ASIDE', 'B', 'BDI', 'BDO', 'BLOCKQUOTE', 'BR', 'CAPTION', 'CITE', 'CODE',
+    'COL', 'COLGROUP', 'DD', 'DEL', 'DETAILS', 'DFN', 'DIV', 'DL', 'DT', 'EM', 'FIGCAPTION', 'FIGURE',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'I', 'IMG', 'INS', 'KBD', 'LI', 'MAIN', 'MARK', 'OL',
+    'P', 'PICTURE', 'PRE', 'Q', 'RP', 'RT', 'RUBY', 'S', 'SAMP', 'SECTION', 'SMALL', 'SOURCE', 'SPAN',
+    'STRONG', 'SUB', 'SUMMARY', 'SUP', 'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TIME', 'TR',
+    'U', 'UL', 'VAR', 'WBR'
+  ])
+  const ALLOWED_ATTRS = new Set([
+    'href', 'src', 'srcset', 'alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'scope',
+    'lang', 'dir', 'start', 'reversed', 'datetime', 'cite', 'media', 'type', 'sizes'
+  ])
+  const SAFE_URI = /^(?:https?:|mailto:|#|\/(?![/\\]))/i
+  const SAFE_IMG_URI = /^(?:https?:|data:image\/(?:png|jpeg|gif|webp|avif);base64,|\/(?![/\\]))/i
+  const parsed = new DOMParser().parseFromString(article.content, 'text/html')
+  const sanitize = (node: Node): Node | null => {
+    if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.nodeValue ?? '')
+    if (node.nodeType !== Node.ELEMENT_NODE) return null
+    const srcEl = node as Element
+    const tag = srcEl.tagName.toUpperCase()
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'IFRAME' || tag === 'OBJECT' || tag === 'EMBED' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+      return null
+    }
+    if (!ALLOWED_TAGS.has(tag)) {
+      const frag = document.createDocumentFragment()
+      for (const child of srcEl.childNodes) {
+        const clean = sanitize(child)
+        if (clean) frag.append(clean)
+      }
+      return frag
+    }
+    const el = document.createElement(tag.toLowerCase())
+    for (const attr of srcEl.attributes) {
+      const name = attr.name.toLowerCase()
+      if (!ALLOWED_ATTRS.has(name)) continue
+      const val = attr.value.trim()
+      if (name === 'href' || name === 'cite') {
+        if (!SAFE_URI.test(val)) continue
+        el.setAttribute(name, val)
+        if (tag === 'A' && name === 'href' && /^https?:/i.test(val)) {
+          el.setAttribute('rel', 'noopener noreferrer')
+        }
+      } else if (name === 'src') {
+        if (!SAFE_IMG_URI.test(val)) continue
+        el.setAttribute(name, val)
+      } else if (name === 'srcset') {
+        const parts = val
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => SAFE_IMG_URI.test(s.split(/\s+/)[0] ?? ''))
+        if (parts.length) el.setAttribute(name, parts.join(', '))
+      } else {
+        el.setAttribute(name, attr.value)
+      }
+    }
+    for (const child of srcEl.childNodes) {
+      const clean = sanitize(child)
+      if (clean) el.append(clean)
+    }
+    return el
+  }
+  for (const child of parsed.body.childNodes) {
+    const clean = sanitize(child)
+    if (clean) content.append(clean)
+  }
   body.append(site, title, byline, content)
   page.append(close, body)
   root.append(page)
 
   const overflow = document.documentElement.style.overflow
   document.documentElement.style.overflow = 'hidden'
-  const onKey = (e) => {
-    if (e.key === 'Escape') host.dispatchEvent(new Event('grove-reader-close'))
-  }
-  host.addEventListener('grove-reader-close', () => {
+  let closed = false
+  const cleanup = (): void => {
+    if (closed) return
+    closed = true
     removeEventListener('keydown', onKey, true)
+    observer.disconnect()
     document.documentElement.style.overflow = overflow
     host.remove()
+  }
+  const onKey = (e: KeyboardEvent): void => {
+    if (!host.isConnected) {
+      cleanup()
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      cleanup()
+    }
+  }
+  const observer = new MutationObserver(() => {
+    if (!host.isConnected) cleanup()
   })
-  close.addEventListener('click', () => host.dispatchEvent(new Event('grove-reader-close')))
+  host.addEventListener('grove-reader-close', cleanup)
+  close.addEventListener('click', cleanup)
   addEventListener('keydown', onKey, true)
   document.documentElement.append(host)
+  observer.observe(document.documentElement, { childList: true })
   page.focus()
   return true
 })()

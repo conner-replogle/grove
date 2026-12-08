@@ -52,11 +52,11 @@ async function pickFolders(ai: AiRunner, req: OrganizeRequest): Promise<Map<stri
     for (const t of chunk) {
       questions[t.id] = { type: 'choice', instructions: `Which folder should browser tab ${t.id} go in?`, criteria }
     }
-    const out = (await ai.run(CLEF, { model: 'clef-flash', state: { tabs: chunk }, questions })) as {
-      answers?: Record<string, { choice?: string; probabilities?: Record<string, number>; confidence?: number }>
-    }
+    const out = (await ai.run(CLEF, { model: 'clef-flash', state: { tabs: chunk }, questions })) as
+      | { answers?: Record<string, { choice?: string; probabilities?: Record<string, number>; confidence?: number }> }
+      | undefined
     for (const t of chunk) {
-      const a = out.answers?.[t.id]
+      const a = out?.answers?.[t.id]
       if (!a?.choice) continue
       const sure = a.probabilities?.[a.choice] ?? a.confidence ?? 0
       if (a.choice === NEW) picks.set(t.id, NEW)
@@ -89,7 +89,8 @@ async function nameFolders(
   tabs: OrganizeRequest['tabs'],
   assign: Record<string, string>
 ): Promise<OrganizeResponse['create']> {
-  const existing = req.folders.map((f) => f.title)
+  const oneLine = (s: string) => s.replace(/[\r\n]+/g, ' ').trim()
+  const existing = req.folders.map((f) => oneLine(f.title))
   const system = [
     'You sort browser tabs into folders.',
     'Put tabs that share a clear topic, project, or task in a folder together; every folder needs at least 2 tabs.',
@@ -100,7 +101,7 @@ async function nameFolders(
   ]
     .filter(Boolean)
     .join(' ')
-  const user = tabs.map((t) => `${t.id}: ${t.title} — ${t.url}`).join('\n')
+  const user = tabs.map((t) => `${t.id}: ${oneLine(t.title)} — ${oneLine(t.url)}`).join('\n')
   const out = (await ai.run(NAMER, {
     messages: [
       { role: 'system', content: system },
@@ -108,8 +109,8 @@ async function nameFolders(
     ],
     response_format: { type: 'json_schema', json_schema: SCHEMA },
     max_tokens: 4096
-  })) as { response?: unknown }
-  let parsed = out.response
+  })) as { response?: unknown } | undefined
+  let parsed = out?.response
   if (typeof parsed === 'string') {
     try {
       parsed = JSON.parse(parsed)
@@ -122,23 +123,23 @@ async function nameFolders(
 
   const open = new Set(tabs.map((t) => t.id))
   const byTitle = new Map(req.folders.map((f) => [f.title.trim().toLowerCase(), f.id]))
-  // New folders by lowercase name, so two of the same name become one.
+  // New folders by lowercase name, so two of the same name merge before the >=2 filter.
   const made = new Map<string, OrganizeResponse['create'][number]>()
   for (const f of folders as { title?: unknown; tabs?: unknown }[]) {
     if (typeof f?.title !== 'string' || !Array.isArray(f.tabs)) continue
     const title = f.title.trim().slice(0, 40)
     const key = title.toLowerCase()
     const ids = [...new Set(f.tabs)].filter((id): id is string => typeof id === 'string' && open.has(id))
-    if (!title) continue
+    if (!title || !ids.length) continue
     const same = byTitle.get(key)
     if (same) {
       for (const id of ids) assign[id] = same
     } else if (made.has(key)) {
       made.get(key)!.tabs.push(...ids)
-    } else if (ids.length >= 2) {
+    } else {
       made.set(key, { title, tabs: ids })
-    } else continue
+    }
     for (const id of ids) open.delete(id)
   }
-  return [...made.values()]
+  return [...made.values()].filter((g) => g.tabs.length >= 2)
 }

@@ -20,15 +20,15 @@
 // gets it back with what was typed.
 import { addressText, keepEditsWhile, onAddressSet, setOwnText } from './address'
 import { onFocusUrlBar, onOpenNewTabSearch, send } from './host-client'
-import { takeKeyboard } from './keyboard'
+import { activeEmbed, deepActiveElement, isPageSurface, takeKeyboard } from './keyboard'
 
 let holding = false
 // The URL bar is open: its field got focus and the user isn't done with it.
 let open = false
 // What the field held when it last lost focus, to put back.
 let typed: { value: string; start: number; end: number } | undefined
-// Webium's own <embed> focus, which the override below stands in front of.
-let focusEmbed: HTMLElement['focus'] = HTMLEmbedElement.prototype.focus
+// Webium's own page-surface focus, which the override below stands in front of.
+let focusSurface: HTMLElement['focus'] = HTMLElement.prototype.focus
 let released: ReturnType<typeof setTimeout> | undefined
 let retries: ReturnType<typeof setTimeout>[] = []
 
@@ -91,18 +91,26 @@ function endNewTabSearch(opened = false): void {
 }
 
 export function openUrlBarOnNewTab(): void {
-  // Webium focuses a tab's <embed> when the tab becomes active. For a New
-  // Tab page (however it opened: the button, Ctrl+T, or switching to a
-  // blank tab) the URL bar gets the keyboard instead.
-  focusEmbed = HTMLEmbedElement.prototype.focus
-  HTMLEmbedElement.prototype.focus = function (this: HTMLEmbedElement, options?: FocusOptions) {
-    if (holding || open) return
-    if (showsNewTabPage(this)) {
-      openForNewTab()
-      return
+  // Webium focuses a tab's <embed> (SurfaceEmbed) or <iframe> (GuestContents)
+  // when the tab becomes active. For a New Tab page (however it opened: the
+  // button, Ctrl+T, or switching to a blank tab) the URL bar gets the keyboard
+  // instead.
+  focusSurface = HTMLElement.prototype.focus
+  const wrap = (orig: HTMLElement['focus']) =>
+    function (this: HTMLElement, options?: FocusOptions) {
+      if (!isPageSurface(this)) {
+        orig.call(this, options)
+        return
+      }
+      if (holding || open) return
+      if (showsNewTabPage(this)) {
+        openForNewTab()
+        return
+      }
+      orig.call(this, options)
     }
-    focusEmbed.call(this, options)
-  }
+  HTMLEmbedElement.prototype.focus = wrap(HTMLEmbedElement.prototype.focus)
+  HTMLIFrameElement.prototype.focus = wrap(HTMLIFrameElement.prototype.focus)
 
   // Ctrl+T: the host switches back to the page the window showed after the
   // search opens, and Chrome then puts that page's address in the field.
@@ -110,7 +118,11 @@ export function openUrlBarOnNewTab(): void {
   onAddressSet((_, text) => {
     // The page's address now, for the field once the search is done with.
     if (searchingForNewTab && text) addressBefore = text
-    if (searchingForNewTab && searchUntouched && text) setTimeout(() => setFieldText(''), 0)
+    if (searchingForNewTab && searchUntouched && text) {
+      setTimeout(() => {
+        if (searchingForNewTab && searchUntouched) setFieldText('')
+      }, 0)
+    }
   })
   // What the user types stays while the page navigates (a redirect, a page
   // still loading): the page's address waits until the URL bar closes.
@@ -142,7 +154,8 @@ export function openUrlBarOnNewTab(): void {
     (e) => {
       // A suggestion picked is the URL bar done with too (closeUrlBarAfterUse
       // closes it), so the field isn't focused again as the page loads.
-      if (e.composedPath().some((n) => n instanceof Element && n.tagName === 'CR-SEARCHBOX-MATCH')) open = false
+      // Clicking a suggestion's remove button keeps the URL bar open.
+      if (isMatchPick(e)) open = false
       if (inSearchbox(e)) return
       open = false
       if (holding) setTimeout(releasePageFocus, 0)
@@ -187,10 +200,10 @@ function claimKeyboard(): void {
   send({ type: 'claimKeyboard', x: Math.round(r.left + r.width * 0.9), y: Math.round(r.top + r.height / 2) })
 }
 
-// Whether an <embed> shows a New Tab page: its cr-tab-webview's tab, looked
-// up in Webium's (hidden) tab strip.
-function showsNewTabPage(embed: HTMLEmbedElement): boolean {
-  const view = (embed.getRootNode() as ShadowRoot).host as (Element & { tabId?: string }) | undefined
+// Whether a page surface (<embed> or <iframe>) shows a New Tab page: its
+// cr-tab-webview's tab, looked up in Webium's (hidden) tab strip.
+function showsNewTabPage(surface: HTMLElement): boolean {
+  const view = (surface.getRootNode() as ShadowRoot).host as (Element & { tabId?: string }) | undefined
   if (view?.tagName !== 'CR-TAB-WEBVIEW' || !view.tabId) return false
   const strip = document.querySelector('webui-browser-app')?.shadowRoot?.querySelector('webui-browser-tab-strip')
   for (const tab of strip?.shadowRoot?.querySelectorAll('webui-browser-tab') ?? []) {
@@ -198,6 +211,27 @@ function showsNewTabPage(embed: HTMLEmbedElement): boolean {
     if (data?.id === view.tabId) return /^chrome:\/\/(newtab|new-tab-page)\/?$/.test(data.url)
   }
   return false
+}
+
+// Whether an event targeted a suggestion row itself (picking it) rather than
+// an inner action button such as the remove ("×") button.
+export function isMatchPick(e: Event): boolean {
+  const path = e.composedPath()
+  const matchIdx = path.findIndex((n) => n instanceof Element && n.tagName === 'CR-SEARCHBOX-MATCH')
+  if (matchIdx < 0) return false
+  for (let i = 0; i < matchIdx; i++) {
+    const n = path[i]
+    if (n instanceof Element && (n.id === 'remove' || n.tagName === 'BUTTON' || n.tagName === 'CR-ICON-BUTTON')) {
+      return false
+    }
+  }
+  return true
+}
+
+// Called synchronously right before opening a match so callers (e.g.
+// splitNextTab) can notify the host before the tab is created.
+export function matchOpening(): void {
+  endNewTabSearch(true)
 }
 
 // The searchbox opened what the user picked (suggestions.ts sees it go to
@@ -218,28 +252,31 @@ export function closeAfterEnter(): void {
 }
 
 // Closes the URL bar: its field loses focus, and the page gets the keyboard
-// back if the bar was holding it.
-export function closeUrlBar(): void {
+// back if the bar was holding it (unless `restorePage` is false, e.g. when
+// opening another Grove overlay or entering sidebar navigation).
+export function closeUrlBar(restorePage = true): void {
   clearTimeout(enterFallback)
-  let el: Element | null = document.activeElement
-  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
-  if (el instanceof HTMLElement) el.blur()
-  releasePageFocus()
+  if (searchboxFocused()) {
+    const el = deepActiveElement()
+    if (el instanceof HTMLElement) el.blur()
+  }
+  releasePageFocus(restorePage)
 }
 
 // The URL bar is done (Enter, Escape, a suggestion, a click elsewhere):
 // give the page the keyboard, if a new tab's URL bar was holding it.
 // Only these end the hold: the field also loses focus for a moment while
 // Webium switches to the new tab.
-export function releasePageFocus(): void {
+export function releasePageFocus(restorePage = true): void {
   open = false
   stopRetries()
   setCentered(false)
   endNewTabSearch()
   if (!holding) return
   holding = false
+  if (!restorePage) return
   const embed = activeEmbed()
-  if (embed) focusEmbed.call(embed)
+  if (embed) focusSurface.call(embed)
 }
 
 // Focuses the URL bar as Ctrl+L does, unless it already has focus
@@ -269,11 +306,22 @@ function fieldInput(): HTMLInputElement | null {
   return field?.getInputElement?.()?.inputElement ?? null
 }
 
-// The element that has focus, down through shadow roots.
-function deepActiveElement(): Element | null {
-  let el: Element | null = document.activeElement
-  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
-  return el
+function inGroveUi(el: Element | null): boolean {
+  let cur: Node | null = el
+  while (cur) {
+    if (cur instanceof Element) {
+      if (
+        cur.tagName === 'GROVE-SIDEBAR' ||
+        cur.matches(
+          '.grove-tab-search-backdrop, .grove-keys-backdrop, .grove-settings-backdrop, .grove-app-menu, .grove-site-panel, .grove-downloads, .grove-permission, .grove-store-card'
+        )
+      ) {
+        return true
+      }
+    }
+    cur = cur.parentNode ?? (cur instanceof ShadowRoot ? cur.host : null)
+  }
+  return false
 }
 
 // Gives the open URL bar its focus back, with what was typed in it and
@@ -292,22 +340,6 @@ function refocus(): void {
 
 function searchboxFocused(): boolean {
   return !!document.querySelector('webui-browser-app')?.shadowRoot?.querySelector('#address')?.matches(':focus-within')
-}
-
-// The <embed> of the active tab's page.
-function activeEmbed(): HTMLElement | undefined {
-  let found: HTMLElement | undefined
-  const walk = (root: ParentNode): void => {
-    for (const el of root.querySelectorAll('*')) {
-      if (found) return
-      if (el.tagName === 'CR-TAB-WEBVIEW' && el.classList.contains('active')) {
-        found = el.shadowRoot?.querySelector<HTMLElement>('.content') ?? undefined
-      } else if (el.shadowRoot) walk(el.shadowRoot)
-    }
-  }
-  const app = document.querySelector('webui-browser-app')?.shadowRoot
-  if (app) walk(app)
-  return found
 }
 
 // Where the floating URL bar opens (app.css): centered over the window for
@@ -350,11 +382,11 @@ export function watchUrlBarPlace(box: HTMLElement): void {
     setTimeout(() => {
       const active = deepActiveElement()
       if (active === fieldInput() || searchboxFocused()) return
-      if (open && active?.tagName !== 'EMBED' && document.hasFocus()) {
+      if (open && !isPageSurface(active) && !inGroveUi(active) && document.hasFocus()) {
         refocus()
         return
       }
-      if (open && active?.tagName === 'EMBED') {
+      if (open && (isPageSurface(active) || inGroveUi(active))) {
         open = false
         holding = false
         stopRetries()

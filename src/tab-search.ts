@@ -12,12 +12,38 @@ import { returnToPage, takeKeyboard } from './keyboard'
 
 const MAX_ROWS = 60
 
-let open: { backdrop: HTMLElement; input: HTMLInputElement; list: HTMLElement; tabs: TabListItem[]; numbers: Map<string, number>; recent: string[]; activeId?: string; workspaceId: string; selected: number; shown: TabListItem[] } | undefined
+interface IndexedTab {
+  tab: TabListItem
+  titleLower: string
+  searchText: string
+}
+
+let open:
+  | {
+      backdrop: HTMLElement
+      input: HTMLInputElement
+      list: HTMLElement
+      tabs: IndexedTab[]
+      numbers: Map<string, number>
+      recent: string[]
+      activeId?: string
+      workspaceId: string
+      selected: number
+      shown: TabListItem[]
+    }
+  | undefined
+
+const indexTabs = (tabs: TabListItem[]): IndexedTab[] =>
+  tabs.map((tab) => {
+    const titleLower = tab.title.toLowerCase()
+    return { tab, titleLower, searchText: `${titleLower}\n${tab.url.toLowerCase()}` }
+  })
 
 onTabList((tabs) => {
   if (!open) return
-  open.tabs = tabs
-  render()
+  const prevId = open.shown[open.selected]?.id
+  open.tabs = indexTabs(tabs)
+  render(prevId)
 })
 
 export function openTabSearch(s: WindowState, recent: string[]): void {
@@ -27,15 +53,21 @@ export function openTabSearch(s: WindowState, recent: string[]): void {
   send({ type: 'listTabs' })
   const backdrop = el('div', 'grove-tab-search-backdrop')
   const card = el('div', 'grove-tab-search')
+  card.setAttribute('role', 'dialog')
+  card.setAttribute('aria-modal', 'true')
+  card.setAttribute('aria-label', 'Search tabs')
   const input = el('input', 'grove-tab-search-input')
   input.type = 'text'
   input.spellcheck = false
   input.placeholder = 'Search tabs, or type a tab’s number'
+  input.setAttribute('aria-label', 'Search tabs')
   const list = el('div', 'grove-tab-search-list')
+  list.setAttribute('role', 'listbox')
   card.append(input, list)
   backdrop.append(card)
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) closeTabSearch()
+    else if (e.target !== input) e.preventDefault()
   })
   // Until the host lists every workspace's: this window's own.
   const order = tabOrder(s)
@@ -55,7 +87,7 @@ export function openTabSearch(s: WindowState, recent: string[]): void {
     backdrop,
     input,
     list,
-    tabs,
+    tabs: indexTabs(tabs),
     numbers: new Map(order.map((e, i) => [e.id, i + 1])),
     recent: [...recent],
     activeId: s.activeEntryId,
@@ -67,22 +99,25 @@ export function openTabSearch(s: WindowState, recent: string[]): void {
     if (open) open.selected = 0
     render()
   })
-  input.addEventListener('keydown', (e) => {
+  backdrop.addEventListener('keydown', (e) => {
     if (!open || e.isComposing) return
     const n = open.shown.length
     if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) open.selected = n ? (open.selected + 1) % n : 0
     else if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) open.selected = n ? (open.selected - 1 + n) % n : 0
-    else if (e.key === 'PageDown') open.selected = Math.min(n - 1, open.selected + 8)
+    else if (e.key === 'PageDown') open.selected = n ? Math.min(n - 1, open.selected + 8) : 0
     else if (e.key === 'PageUp') open.selected = Math.max(0, open.selected - 8)
-    else if (e.key === 'Enter') return void (e.preventDefault(), pick(open.shown[open.selected]))
-    else if (e.key === 'Escape') return void (e.preventDefault(), closeTabSearch())
+    else if (e.key === 'Enter') return void (e.preventDefault(), e.stopPropagation(), pick(open.shown[open.selected]))
+    else if (e.key === 'Escape') return void (e.preventDefault(), e.stopPropagation(), closeTabSearch())
     else return
     e.preventDefault()
+    e.stopPropagation()
     paintSelection()
   })
   render()
   root.append(backdrop)
-  takeKeyboard(() => input.focus())
+  takeKeyboard(() => {
+    if (open?.input === input) input.focus()
+  })
 }
 
 export function closeTabSearch(back = true): void {
@@ -109,36 +144,40 @@ function matches(): TabListItem[] {
   }
   // Last used first: this window's own recent tabs, then by when each was
   // last shown anywhere.
-  const byRecent = (a: TabListItem, b: TabListItem): number => recentAt(a) - recentAt(b) || b.lastActive - a.lastActive
-  const others = o.tabs.filter((t) => t.id !== o.activeId)
+  const byRecent = (a: IndexedTab, b: IndexedTab): number => recentAt(a.tab) - recentAt(b.tab) || b.tab.lastActive - a.tab.lastActive
+  const others = o.tabs.filter((x) => x.tab.id !== o.activeId)
   if (!query) {
-    const current = o.tabs.find((t) => t.id === o.activeId)
-    return [...others.sort(byRecent), ...(current ? [current] : [])]
+    const current = o.tabs.find((x) => x.tab.id === o.activeId)
+    return [...others.sort(byRecent).map((x) => x.tab), ...(current ? [current.tab] : [])]
   }
   const number = /^\d+$/.test(query) ? Number(query) : undefined
   const words = query.split(/\s+/)
-  const text = (t: TabListItem): string => `${t.title}\n${t.url}`.toLowerCase()
-  const found = o.tabs.filter((t) => words.every((w) => text(t).includes(w)))
-  const score = (t: TabListItem): number => {
-    const title = t.title.toLowerCase()
+  const found = o.tabs.filter((x) => words.every((w) => x.searchText.includes(w)))
+  const score = (x: IndexedTab): number => {
     let s = 0
-    if (title.startsWith(words[0])) s += 4
-    else if (title.includes(words[0])) s += 2
-    if (t.workspaceId === undefined || t.workspaceId === o.workspaceId) s += 1
+    if (x.titleLower.startsWith(words[0])) s += 4
+    else if (x.titleLower.includes(words[0])) s += 2
+    if (x.tab.workspaceId === undefined || x.tab.workspaceId === o.workspaceId) s += 1
     return s
   }
-  const ranked = found.sort((a, b) => score(b) - score(a) || byRecent(a, b))
+  const ranked = found.sort((a, b) => score(b) - score(a) || byRecent(a, b)).map((x) => x.tab)
   if (number === undefined) return ranked
-  const numbered = o.tabs.find((t) => o.numbers.get(t.id) === number)
+  const numbered = o.tabs.find((x) => o.numbers.get(x.tab.id) === number)?.tab
   return numbered ? [numbered, ...ranked.filter((t) => t !== numbered)] : ranked
 }
 
-function render(): void {
+function render(preserveId?: string): void {
   if (!open) return
   open.shown = matches().slice(0, MAX_ROWS)
-  open.selected = Math.min(open.selected, Math.max(0, open.shown.length - 1))
+  if (preserveId) {
+    const idx = open.shown.findIndex((t) => t.id === preserveId)
+    open.selected = idx >= 0 ? idx : Math.min(open.selected, Math.max(0, open.shown.length - 1))
+  } else {
+    open.selected = Math.min(open.selected, Math.max(0, open.shown.length - 1))
+  }
   const rows = open.shown.map((t, i) => {
     const row = el('div', 'grove-tab-search-row')
+    row.setAttribute('role', 'option')
     row.dataset.index = String(i)
     if (!t.live) row.classList.add('unloaded')
     const n = open!.numbers.get(t.id)
@@ -152,6 +191,7 @@ function render(): void {
     if (t.workspaceId !== open!.workspaceId) row.append(el('span', 'grove-tab-search-where', t.workspace ?? 'Essential'))
     if (t.id === open!.activeId) row.append(el('span', 'grove-tab-search-where', 'Current'))
     row.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return
       e.preventDefault()
       pick(t)
     })
@@ -167,6 +207,7 @@ function paintSelection(): void {
   for (const row of open.list.querySelectorAll<HTMLElement>('.grove-tab-search-row')) {
     const on = Number(row.dataset.index) === open.selected
     row.classList.toggle('selected', on)
+    row.setAttribute('aria-selected', on ? 'true' : 'false')
     if (on) row.scrollIntoView({ block: 'nearest' })
   }
 }

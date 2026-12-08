@@ -1,5 +1,5 @@
 {
-  "//": "The Chromium and Node a Grove bundle ships (scripts/bundle.mjs). Changing either makes the next release a full update: installed copies download the whole bundle, not just the UI.",
+  "//": "The Chromium and Node a Grove bundle ships (scripts/bundle.ts). Changing either makes the next release a full update: installed copies download the whole bundle, not just the UI.",
   "chromium": {
     "version": "155.0.8059.84",
     "linux-x64": {

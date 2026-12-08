@@ -1,4 +1,9 @@
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { Store } from '../host/store.ts'
+import { insertPane } from '../host/split.ts'
 import {
   activateEntry,
   addEntry,
@@ -7,6 +12,7 @@ import {
   createAgentWorkspace,
   createBlankWorkspace,
   createGroup,
+  createSplit,
   createWorkspace,
   deleteWorkspace,
   editWorkspace,
@@ -551,5 +557,79 @@ describe('pinned pages', () => {
     let m = emptyModel()
     m = keepPins(withWorkspace(m, m.workspaces[0].id, (w) => addEntry(w, { url: 'chrome://newtab/' }, { pinned: true })[0]))
     expect(m.workspaces[0].entries[0].pin).toBeUndefined()
+  })
+
+  it('persists entry.pin across Store save and load', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'grove-store-'))
+    const path = join(dir, 'grove-workspaces.json')
+    const store = new Store(path)
+    let m = emptyModel()
+    m = withWorkspace(m, m.workspaces[0].id, (w) => addEntry(w, { url: 'https://mail.test/inbox', title: 'Mail' }, { pinned: true })[0])
+    m = keepPins(m)
+    m = withWorkspace(m, m.workspaces[0].id, (w) => updateEntry(w, w.entries[0].id, { url: 'https://mail.test/settings' }))
+    store.save(m)
+    store.flush()
+    const reloaded = new Store(path).load()
+    expect(reloaded.workspaces[0].entries[0].pin).toEqual({
+      url: 'https://mail.test/inbox',
+      title: 'Mail',
+      favicon: undefined
+    })
+  })
+})
+
+describe('regression fixes', () => {
+  it('unpins all members of a pinned split view', () => {
+    let m = emptyModel()
+    const wsId = m.workspaces[0].id
+    let a = ''
+    let b = ''
+    m = withWorkspace(m, wsId, (w) => {
+      let ea
+      let eb
+      ;[w, ea] = addEntry(w, { url: 'https://a.test' }, { pinned: true })
+      ;[w, eb] = addEntry(w, { url: 'https://b.test' }, { pinned: true })
+      a = ea.id
+      b = eb.id
+      return createSplit(w, [a, b])[0]
+    })
+    m = withWorkspace(m, wsId, (w) => setPinned(w, a, false))
+    const ws = getWorkspace(m, wsId)!
+    expect(ws.entries.every((e) => !e.pinned)).toBe(true)
+    expect(ws.splits?.length).toBe(1)
+  })
+
+  it('does not attach a new unpinned tab to a pinned folder via afterId', () => {
+    let m = emptyModel()
+    const wsId = m.workspaces[0].id
+    let pinId = ''
+    let newId = ''
+    m = withWorkspace(m, wsId, (w) => {
+      let ep
+      let en
+      ;[w, ep] = addEntry(w, { url: 'https://p.test' }, { pinned: true })
+      pinId = ep.id
+      ;[w] = createGroup(w, [pinId], 'Pinned Folder')
+      ;[w, en] = addEntry(w, { url: 'https://new.test' }, { afterId: pinId })
+      newId = en.id
+      return w
+    })
+    const added = getWorkspace(m, wsId)!.entries.find((e) => e.id === newId)!
+    expect(added.pinned).toBe(false)
+    expect(added.groupId).toBeUndefined()
+  })
+
+  it('refuses to delete the last user workspace when an agent workspace exists', () => {
+    let m = emptyModel()
+    const homeId = m.workspaces[0].id
+    ;[m] = createAgentWorkspace(m)
+    const after = deleteWorkspace(m, homeId)
+    expect(after.workspaces.some((w) => w.id === homeId)).toBe(true)
+  })
+
+  it('insertPane does not duplicate leaf when tree only contains entryId', () => {
+    const single = { entryId: 'a', size: 100 }
+    const out = insertPane(single, 'a', 'right', 'a')
+    expect(out).toEqual(single)
   })
 })

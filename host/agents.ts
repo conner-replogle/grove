@@ -1,5 +1,5 @@
 // Local agents (Claude Code and the like) drive Grove through the Model
-// Context Protocol: `grove mcp` (launcher/mcp.mjs) joins an agent's stdio
+// Context Protocol: `grove mcp` (launcher/mcp.ts) joins an agent's stdio
 // to a socket only this user can open, and every connection to it is one
 // agent. An agent works in tabs of its own, in the Agents workspace, with
 // the user's own logins: their pages open in the background of a window,
@@ -10,17 +10,18 @@
 // An agent only ever sees and drives its own tabs: the ones it opened, and
 // the pages those opened.
 import { createHash } from 'node:crypto'
-import { chmodSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Bridge, GroveHost } from './host.ts'
 
 // The socket of the Grove running on a profile.
 export function agentSocket(profile: string): string {
   const id = createHash('sha256').update(profile).digest('hex').slice(0, 10)
   if (process.platform === 'win32') return `\\\\.\\pipe\\grove-agent-${id}`
-  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), `grove-agent-${id}.sock`)
+  const base = process.env.XDG_RUNTIME_DIR || join(tmpdir(), `grove-${process.getuid?.() ?? 'user'}`)
+  return join(base, `grove-agent-${id}.sock`)
 }
 
 export interface Cdp {
@@ -47,6 +48,7 @@ interface Agent {
   nextTab: number
   // Things to tell the agent with its next result (a page opened a tab).
   notes: string[]
+  closed?: boolean
 }
 
 type Args = Record<string, any>
@@ -222,6 +224,9 @@ export class AgentServer {
       if (targetInfo.type !== 'page' || !targetInfo.openerId) return
       if ([...this.targets.values()].includes(targetInfo.openerId)) this.openers.set(targetInfo.targetId, targetInfo.openerId)
     })
+    this.cdp.on('Target.targetDestroyed', ({ targetId }) => {
+      if (targetId) this.openers.delete(targetId)
+    })
     this.host.agentOpener = (targetId) => {
       const opener = this.openers.get(targetId)
       this.openers.delete(targetId)
@@ -261,13 +266,33 @@ export class AgentServer {
     return this.targets.get(t) === frameId
   }
 
+  private socketPath?: string
+
   listen(path: string): void {
-    if (process.platform !== 'win32') rmSync(path, { force: true })
+    this.socketPath = path
+    if (process.platform !== 'win32') {
+      const dir = dirname(path)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (!process.env.XDG_RUNTIME_DIR) {
+        try {
+          chmodSync(dir, 0o700)
+        } catch {}
+      }
+      rmSync(path, { force: true })
+    }
     this.server = createServer((socket) => this.connect(socket))
     this.server.on('error', (e) => this.log('agents:', e.message))
     this.server.listen(path, () => {
       if (process.platform !== 'win32') chmodSync(path, 0o600)
     })
+  }
+
+  close(): void {
+    this.server?.close()
+    this.server = undefined
+    if (this.socketPath && process.platform !== 'win32') {
+      rmSync(this.socketPath, { force: true })
+    }
   }
 
   // ---- The protocol: JSON-RPC, a message to a line ----
@@ -292,6 +317,10 @@ export class AgentServer {
           reply({ id: null, error: { code: -32700, message: 'parse error' } })
           continue
         }
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+          reply({ id: null, error: { code: -32600, message: 'invalid request' } })
+          continue
+        }
         void this.handle(agent, msg).then(
           (result) => msg.id !== undefined && result !== undefined && reply({ id: msg.id, result }),
           (e: Error) => msg.id !== undefined && reply({ id: msg.id, error: { code: -32603, message: e.message } })
@@ -300,11 +329,17 @@ export class AgentServer {
     })
     const done = () => {
       if (!this.agents.delete(agent)) return
+      agent.closed = true
       this.log(`agents: ${agent.name} left`)
       // Its tabs stay, for the user to look at; Grove may unload them now.
       for (const t of agent.tabs.values()) {
         this.owner.delete(t.entryId)
-        if (t.sessionId) void this.cdp.send('Target.detachFromTarget', { sessionId: t.sessionId }).catch(() => {})
+        this.targets.delete(t)
+        if (t.sessionId) {
+          this.bySession.delete(t.sessionId)
+          void this.cdp.send('Target.detachFromTarget', { sessionId: t.sessionId }).catch(() => {})
+          t.sessionId = undefined
+        }
       }
     }
     socket.on('close', done)
@@ -382,20 +417,40 @@ export class AgentServer {
   private session(t: AgentTab): Promise<string> {
     if (t.sessionId) return Promise.resolve(t.sessionId)
     t.attaching ??= (async () => {
+      let attachedSession: string | undefined
       try {
         const tabId = await this.host.agentTab(t.entryId)
         const targetId = await this.bridge.call<string | null>('targetOf', tabId)
         if (!targetId) throw new Error(`Chrome has no page for tab ${t.id}`)
         const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true })
+        attachedSession = sessionId
+        const owner = this.owner.get(t.entryId)
+        if (!owner || owner.closed) {
+          void this.cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {})
+          throw new Error('agent disconnected')
+        }
         this.bySession.set(sessionId, t)
         this.targets.set(t, targetId)
-        t.sessionId = sessionId
         await this.cdp.send('Page.enable', {}, sessionId)
         // A tab in the background stops drawing; this keeps it drawing (for
         // screenshots) and makes the page act as focused, as it would for
         // a person using it.
         await this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId)
+        if (owner.closed || !this.owner.has(t.entryId)) {
+          this.bySession.delete(sessionId)
+          this.targets.delete(t)
+          void this.cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {})
+          throw new Error('agent disconnected')
+        }
+        t.sessionId = sessionId
         return sessionId
+      } catch (e) {
+        if (attachedSession && !t.sessionId) {
+          this.bySession.delete(attachedSession)
+          this.targets.delete(t)
+          void this.cdp.send('Target.detachFromTarget', { sessionId: attachedSession }).catch(() => {})
+        }
+        throw e
       } finally {
         t.attaching = undefined
       }
@@ -427,16 +482,21 @@ export class AgentServer {
 
   // Runs an action, which stops waiting if the page opens a dialog (that
   // holds the page, and the action's reply, until it's answered).
-  private async guard<T>(t: AgentTab, action: () => Promise<T>): Promise<T | string> {
+  private async guard<T>(t: AgentTab, action: (aborted: () => boolean) => Promise<T>): Promise<T | string> {
     if (t.dialog) return this.dialogNote(t)
+    let cancelled = false
     let off!: () => void
     const opened = new Promise<string>((resolve) => {
-      off = () => resolve(this.dialogNote(t))
+      off = () => {
+        cancelled = true
+        resolve(this.dialogNote(t))
+      }
       t.onDialog.push(off)
     })
     try {
-      return await Promise.race([action(), opened])
+      return await Promise.race([action(() => cancelled || !!t.dialog), opened])
     } finally {
+      cancelled = true
       t.onDialog = t.onDialog.filter((f) => f !== off)
     }
   }
@@ -459,9 +519,11 @@ export class AgentServer {
     switch (name) {
       case 'open_tab': {
         const entryId = await this.host.agentOpen(a.url ? webUrl(String(a.url)) : 'about:blank')
+        if (agent.closed) return ''
         const t = this.addTab(agent, entryId)
         agent.current = t.id
         await this.session(t)
+        if (agent.closed) return ''
         await this.settle(t)
         return this.state(t)
       }
@@ -526,8 +588,9 @@ export class AgentServer {
           await this.send(t, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers })
           if (name === 'click') {
             const button = a.button ?? 'left'
+            const btnBit = button === 'right' ? 2 : button === 'middle' ? 4 : 1
             const mouse = (type: string, clickCount: number) =>
-              this.send(t, 'Input.dispatchMouseEvent', { type, x, y, button, clickCount, modifiers, buttons: type === 'mousePressed' ? 1 : 0 })
+              this.send(t, 'Input.dispatchMouseEvent', { type, x, y, button, clickCount, modifiers, buttons: type === 'mousePressed' ? btnBit : 0 })
             for (let n = 1; n <= (a.double ? 2 : 1); n++) {
               await this.host.agentPress(t.entryId, () => mouse('mousePressed', n))
               await mouse('mouseReleased', n)
@@ -539,26 +602,32 @@ export class AgentServer {
       }
       case 'type': {
         const t = this.tab(agent, a.tab)
-        return this.guard(t, async () => {
+        return this.guard(t, async (aborted) => {
           const objectId = await this.object(t, a.ref)
-          await this.onNode(t, a.ref, 'DOM.focus').catch(() => {})
-          await this.send(t, 'Runtime.callFunctionOn', {
-            objectId,
-            functionDeclaration: `function (append) {
-              this.focus()
-              if (append) return
-              if (typeof this.select === 'function') this.select()
-              else if (this.isContentEditable) {
-                const r = document.createRange()
-                r.selectNodeContents(this)
-                getSelection().removeAllRanges()
-                getSelection().addRange(r)
-              }
-            }`,
-            arguments: [{ value: !!a.append }]
-          })
+          try {
+            await this.onNode(t, a.ref, 'DOM.focus').catch(() => {})
+            await this.send(t, 'Runtime.callFunctionOn', {
+              objectId,
+              functionDeclaration: `function (append) {
+                this.focus()
+                if (append) return
+                if (typeof this.select === 'function') this.select()
+                else if (this.isContentEditable) {
+                  const r = document.createRange()
+                  r.selectNodeContents(this)
+                  getSelection().removeAllRanges()
+                  getSelection().addRange(r)
+                }
+              }`,
+              arguments: [{ value: !!a.append }]
+            })
+          } finally {
+            void this.send(t, 'Runtime.releaseObject', { objectId }).catch(() => {})
+          }
+          if (aborted()) return ''
           if (a.text) await this.send(t, 'Input.insertText', { text: String(a.text) })
           else if (!a.append) await this.key(t, 'Delete')
+          if (aborted()) return ''
           if (a.submit) await this.key(t, 'Enter')
           await this.settle(t, a.submit ? 300 : 50)
           return this.state(t)
@@ -587,21 +656,27 @@ export class AgentServer {
       case 'select_option': {
         const t = this.tab(agent, a.tab)
         return this.guard(t, async () => {
+          const values = Array.isArray(a.values) ? a.values.map(String) : a.values != null ? [String(a.values)] : []
           const objectId = await this.object(t, a.ref)
-          const r = await this.send(t, 'Runtime.callFunctionOn', {
-            objectId,
-            returnByValue: true,
-            functionDeclaration: `function (values) {
-              if (!(this instanceof HTMLSelectElement)) return 'not a <select>'
-              const picked = [...this.options].filter((o) => values.includes(o.value) || values.includes(o.label.trim()))
-              if (!picked.length) return 'no option matches; options: ' + [...this.options].map((o) => o.label.trim()).join(', ')
-              for (const o of this.options) o.selected = picked.includes(o)
-              this.dispatchEvent(new Event('input', { bubbles: true }))
-              this.dispatchEvent(new Event('change', { bubbles: true }))
-              return ''
-            }`,
-            arguments: [{ value: (a.values ?? []).map(String) }]
-          })
+          let r: any
+          try {
+            r = await this.send(t, 'Runtime.callFunctionOn', {
+              objectId,
+              returnByValue: true,
+              functionDeclaration: `function (values) {
+                if (!(this instanceof HTMLSelectElement)) return 'not a <select>'
+                const picked = [...this.options].filter((o) => values.includes(o.value) || values.includes(o.label.trim()))
+                if (!picked.length) return 'no option matches; options: ' + [...this.options].map((o) => o.label.trim()).join(', ')
+                for (const o of this.options) o.selected = picked.includes(o)
+                this.dispatchEvent(new Event('input', { bubbles: true }))
+                this.dispatchEvent(new Event('change', { bubbles: true }))
+                return ''
+              }`,
+              arguments: [{ value: values }]
+            })
+          } finally {
+            void this.send(t, 'Runtime.releaseObject', { objectId }).catch(() => {})
+          }
           if (r.result?.value) throw new Error(r.result.value)
           await this.settle(t)
           return this.state(t)
@@ -609,19 +684,28 @@ export class AgentServer {
       }
       case 'wait_for': {
         const t = this.tab(agent, a.tab)
-        return this.guard(t, async () => {
-          if (a.seconds) await sleep(Math.min(Number(a.seconds), 60) * 1000)
-          if (a.text || a.text_gone) {
-            const until = Date.now() + Math.min(Number(a.timeout ?? 20), 120) * 1000
-            const want = JSON.stringify(a.text ?? a.text_gone)
+        return this.guard(t, async (aborted) => {
+          const secs = Number(a.seconds)
+          if (a.seconds !== undefined && Number.isFinite(secs) && secs > 0) {
+            await sleep(Math.min(secs, 60) * 1000)
+          }
+          if (aborted()) return ''
+          const rawTimeout = a.timeout === undefined ? 20 : Number(a.timeout)
+          const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 120) : 20
+          const waitText = async (needle: string, wantPresent: boolean) => {
+            const until = Date.now() + timeoutSec * 1000
+            const want = JSON.stringify(needle)
             const expr = `(document.body?.innerText ?? '').includes(${want})`
             for (;;) {
-              const has = await this.evaluate(t, expr).catch(() => false)
-              if (a.text ? has : !has) break
-              if (Date.now() > until) throw new Error(`Timed out waiting for ${a.text ? '' : 'the end of '}${want}.`)
+              if (aborted()) return
+              const has = await this.evaluate(t, expr).catch(() => undefined)
+              if (typeof has === 'boolean' && has === wantPresent) break
+              if (Date.now() > until) throw new Error(`Timed out waiting for ${wantPresent ? '' : 'the end of '}${want}.`)
               await sleep(250)
             }
           }
+          if (a.text) await waitText(String(a.text), true)
+          if (a.text_gone && !aborted()) await waitText(String(a.text_gone), false)
           return this.state(t)
         })
       }
@@ -771,8 +855,9 @@ const KEYS: Record<string, [code: string, keyCode: number, text?: string]> = {
 }
 
 function keyOf(name: string): { key: string; code: string; keyCode: number; text?: string } {
-  const known = KEYS[name] ?? KEYS[name[0].toUpperCase() + name.slice(1)]
-  if (known) return { key: name === 'Space' ? ' ' : name, code: known[0], keyCode: known[1], text: known[2] }
+  const canonical = name in KEYS ? name : name ? name[0].toUpperCase() + name.slice(1) : ''
+  const known = KEYS[canonical]
+  if (known) return { key: canonical === 'Space' ? ' ' : canonical, code: known[0], keyCode: known[1], text: known[2] }
   if (/^F\d{1,2}$/.test(name)) return { key: name, code: name, keyCode: 111 + Number(name.slice(1)) }
   if (name.length === 1) {
     const upper = name.toUpperCase()
@@ -807,8 +892,8 @@ function area(q: number[]): number {
 export function webUrl(url: string): string {
   const u = url.trim()
   if (u === 'about:blank') return u
-  // "localhost:3000" and "example.com:8080/x" are host:port, not a scheme.
-  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(u) && !/^[\w.-]+:\d+(\/|$)/.test(u)
+  // "localhost:3000", "localhost:3000?a=1", and "example.com:8080/x" are host:port, not a scheme.
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(u) && !/^[\w.-]+:\d+([/?#]|$)/.test(u)
   const full = hasScheme ? u : /^(localhost|127\.|\[::1\])/.test(u) ? `http://${u}` : `https://${u}`
   let parsed: URL
   try {

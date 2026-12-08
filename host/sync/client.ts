@@ -129,9 +129,15 @@ export async function probe(server: string, secret: string, invite?: string, tim
     }
     ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', v: SYNC_PROTOCOL, token: keys.token, cursor: 0, invite } satisfies ClientMessage))
     ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data)) as ServerMessage
-      if (msg.t === 'error') end(new Error(`the server says: ${msg.message}`))
-      else if (msg.t === 'ready') end()
+      let msg: ServerMessage
+      try {
+        msg = JSON.parse(String(ev.data)) as ServerMessage
+      } catch {
+        end(new Error(`${server} sent an unexpected response`))
+        return
+      }
+      if (msg?.t === 'error') end(new Error(`the server says: ${msg.message}`))
+      else if (msg?.t === 'ready') end()
     }
     ws.onerror = () => end(new Error(`can't reach ${server} (or it turned this account away)`))
     ws.onclose = () => end(new Error(`${server} closed the connection`))
@@ -190,12 +196,15 @@ export class SyncClient {
   private backlog = 0
   // The server said the account is full: compact before pushing again.
   private full = false
+  private lastCompactSeq = 0
   private firstChangeAt?: number
   private retryMs = 1000
   private queue: Promise<void> = Promise.resolve()
   private commitTimer?: ReturnType<typeof setTimeout>
   private saveTimer?: ReturnType<typeof setTimeout>
   private retryTimer?: ReturnType<typeof setTimeout>
+  private pingTimer?: ReturnType<typeof setInterval>
+  private lastPongAt = 0
 
   constructor(opts: {
     statePath: string
@@ -223,13 +232,14 @@ export class SyncClient {
     this.joined = saved?.joined ?? false
     this.lastSync = saved?.lastSync
     this.pending = new Set(saved?.pending ?? [])
-    const dropped = gcTombstones(this.records)
+    const dropped = gcTombstones(this.records, Date.now(), this.pending)
     if (dropped) this.log(`sync: forgot ${dropped} record(s) removed over a month ago`)
     this.launchStamp = this.records.get(META)?.f.lastWorkspace?.[1]
   }
 
   async start(): Promise<void> {
     this.keys = await deriveKeys(this.config.secret)
+    if (this.stopped) return
     this.open()
   }
 
@@ -245,40 +255,64 @@ export class SyncClient {
 
   // Changes what this device syncs, from now on.
   async setScope(scope: Scope): Promise<void> {
+    if (this.stopped) return
     this.scope = scope
-    if (!this.joined) return
-    // Turning unpinned tabs on sends this device's (commit first), then
-    // brings in other devices'.
-    this.commitLocal()
-    await this.applyRemote()
-    this.commitLocal()
-    await this.push()
-    this.onStatus()
+    const task = this.queue
+      .then(async () => {
+        if (this.stopped || !this.joined) return
+        // Turning unpinned tabs on sends this device's (commit first), then
+        // brings in other devices'.
+        this.commitLocal()
+        await this.applyRemote()
+        if (this.stopped) return
+        this.commitLocal()
+        await this.push()
+        this.onStatus()
+      })
+      .catch((e: unknown) => this.log('sync:', e))
+    this.queue = task
+    await task
   }
 
   stop(): void {
     this.stopped = true
     clearTimeout(this.retryTimer)
     clearTimeout(this.commitTimer)
-    this.socket?.close()
+    clearTimeout(this.saveTimer)
+    clearInterval(this.pingTimer)
+    this.retryTimer = this.commitTimer = this.saveTimer = this.pingTimer = undefined
+    if (this.socket) {
+      this.socket.onopen = this.socket.onmessage = this.socket.onclose = this.socket.onerror = null
+      try {
+        this.socket.close()
+      } catch {}
+      this.socket = undefined
+    }
   }
 
   // The host's model changed: record it soon, and push it.
   localChanged(): void {
-    if (!this.joined) return
+    if (this.stopped || !this.joined) return
     clearTimeout(this.commitTimer)
     const now = Date.now()
     this.firstChangeAt ??= now
     const wait = Math.max(0, Math.min(this.commitDelayMs, this.firstChangeAt + COMMIT_MAX_WAIT_MS - now))
     this.commitTimer = setTimeout(() => {
       this.firstChangeAt = undefined
-      this.commitLocal()
-      void this.push()
+      if (this.stopped) return
+      this.queue = this.queue
+        .then(async () => {
+          if (this.stopped) return
+          this.commitLocal()
+          await this.push()
+        })
+        .catch((e: unknown) => this.log('sync:', e))
     }, wait)
   }
 
   // Synchronous: for quitting. What wasn't pushed goes next time.
   flush(): void {
+    if (this.stopped) return
     clearTimeout(this.commitTimer)
     this.commitLocal()
     clearTimeout(this.saveTimer)
@@ -294,19 +328,28 @@ export class SyncClient {
     this.socket = socket
     this.ready = false
     this.setConnection('connecting')
-    socket.onopen = () => this.send({ t: 'hello', v: SYNC_PROTOCOL, token: keys.token, cursor: this.cursor })
+    socket.onopen = () => {
+      this.lastPongAt = Date.now()
+      this.send({ t: 'hello', v: SYNC_PROTOCOL, token: keys.token, cursor: this.cursor })
+    }
     socket.onmessage = (ev) => {
+      if (this.stopped || this.socket !== socket) return
+      this.lastPongAt = Date.now()
       let msg: ServerMessage
       try {
         msg = JSON.parse(String(ev.data))
       } catch {
         return
       }
+      if (!msg || typeof msg !== 'object') return
+      if (msg.t === 'pong') return
       this.queue = this.queue.then(() => this.handle(msg)).catch((e: unknown) => this.log('sync:', e))
     }
     socket.onerror = () => {}
     socket.onclose = (ev) => {
       if (this.socket !== socket) return
+      clearInterval(this.pingTimer)
+      this.pingTimer = undefined
       const { code, reason } = (ev ?? {}) as { code?: number; reason?: string }
       const why = code ? ` (${code}${reason ? ` ${reason}` : ''}${this.ready ? '' : ', before ready'})` : ''
       this.socket = undefined
@@ -324,12 +367,17 @@ export class SyncClient {
   }
 
   private send(msg: ClientMessage): boolean {
-    if (this.socket?.readyState !== OPEN) return false
-    this.socket.send(JSON.stringify(msg))
-    return true
+    if (this.stopped || this.socket?.readyState !== OPEN) return false
+    try {
+      this.socket.send(JSON.stringify(msg))
+      return true
+    } catch {
+      return false
+    }
   }
 
   private async handle(msg: ServerMessage): Promise<void> {
+    if (this.stopped) return
     switch (msg.t) {
       case 'snapshot':
       case 'change':
@@ -340,11 +388,24 @@ export class SyncClient {
           this.log('sync: the server is behind this device; sending everything again')
           for (const id of this.records.keys()) this.pending.add(id)
           this.cursor = msg.seq
+          this.lastCompactSeq = 0
         }
         this.ready = true
         this.retryMs = 1000
         this.lastSync = Date.now()
         this.setConnection('online')
+        clearInterval(this.pingTimer)
+        this.pingTimer = setInterval(() => {
+          if (this.stopped || !this.socket) return
+          if (Date.now() - this.lastPongAt > 120_000) {
+            try {
+              this.socket.close()
+            } catch {}
+            return
+          }
+          this.send({ t: 'ping' })
+        }, 45_000)
+        this.pingTimer.unref?.()
         if (!this.joined) {
           const { model, remap } = adopt(this.host.model(), this.records, (id) => this.host.isLive(id), this.scope)
           this.joined = true
@@ -401,6 +462,7 @@ export class SyncClient {
     const code = msg.code ?? (/full/i.test(msg.message) ? 'full' : /token|invite|account/i.test(msg.message) ? 'auth' : /blob/i.test(msg.message) ? 'too_big' : 'protocol')
     if (code === 'auth') {
       this.fatal = msg.message
+      this.setConnection('error')
       return
     }
     if (code === 'full') {
@@ -413,8 +475,13 @@ export class SyncClient {
         ids.forEach((id) => this.pending.add(id))
       }
       if (this.ready) {
+        if (this.cursor <= this.lastCompactSeq) {
+          this.fatal = 'this account is full on the server, and compacting could not free enough room'
+          this.setConnection('error')
+          return
+        }
         await this.compact()
-        await this.push()
+        if (!this.fatal) await this.push()
       }
       return
     }
@@ -424,20 +491,29 @@ export class SyncClient {
       const ids = this.inflight.get(msg.id) ?? []
       this.inflight.delete(msg.id)
       this.log(`sync: the server turned down ${ids.length} record(s) as too big`)
+      this.saveSoon()
+      this.onStatus()
     }
   }
 
   // A change (or snapshot) from the server: merged into the records, then
   // into the host's model once caught up.
   private async receive(seq: number, blob: string): Promise<void> {
+    if (this.stopped) return
     let incoming: Records
     try {
       incoming = parseRecords(JSON.parse(await unseal(this.keys!, blob)).r)
     } catch (e) {
       this.log(`sync: can't open change ${seq}, skipping it:`, e)
-      this.cursor = Math.max(this.cursor, seq)
+      if (this.joined && !this.ready) {
+        const caught = (this.catchUp ??= { records: new Map(), seq: 0 })
+        caught.seq = Math.max(caught.seq, seq)
+      } else {
+        this.cursor = Math.max(this.cursor, seq)
+      }
       return
     }
+    if (this.stopped) return
     // Local changes are recorded first, so they merge with a fair stamp
     // rather than being overwritten by the model built from the records.
     if (this.joined) this.commitLocal()
@@ -447,7 +523,7 @@ export class SyncClient {
     if (this.ready) this.backlog++
     this.noteElsewhere(incoming)
     if (this.joined && !this.ready) {
-      const caught = (this.catchUp ??= { records: new Map(), seq: this.cursor })
+      const caught = (this.catchUp ??= { records: new Map(), seq: 0 })
       merge(caught.records, incoming)
       caught.seq = Math.max(caught.seq, seq)
       return
@@ -478,12 +554,13 @@ export class SyncClient {
   }
 
   private async applyRemote(): Promise<void> {
+    if (this.stopped) return
     const next = materialize(this.host.model(), this.records, this.scope)
     await this.host.apply(next, new Map())
   }
 
   private commitLocal(): void {
-    if (!this.joined) return
+    if (this.stopped || !this.joined) return
     const changed = commit(this.records, this.host.model(), () => this.clock.tick(), this.scope)
     if (!changed.size) return
     changed.forEach((id) => this.pending.add(id))
@@ -494,7 +571,7 @@ export class SyncClient {
   private async push(): Promise<void> {
     // Halved whenever a batch seals too big for the server.
     let limit = BATCH_CHARS
-    while (this.ready && !this.full && this.pending.size && this.socket?.readyState === OPEN) {
+    while (!this.stopped && !this.fatal && this.ready && !this.full && this.pending.size && this.socket?.readyState === OPEN) {
       // As many as fit in a batch, by size.
       const ids: string[] = []
       let chars = 0
@@ -508,7 +585,7 @@ export class SyncClient {
       const id = this.nextBatch++
       this.inflight.set(id, ids)
       const blob = await seal(this.keys!, JSON.stringify({ r: serializeRecords(this.records, ids) }))
-      if (!this.inflight.has(id)) return // the connection dropped meanwhile
+      if (this.stopped || !this.inflight.has(id)) return // stopped or connection dropped meanwhile
       if (blob.length > MAX_BLOB) {
         this.inflight.delete(id)
         if (ids.length > 1) {
@@ -519,6 +596,8 @@ export class SyncClient {
           // and addresses are capped, so this shouldn't happen): it stays
           // here rather than failing the push over and over.
           this.log(`sync: record ${ids[0]} is too big to sync; it stays on this device`)
+          this.saveSoon()
+          this.onStatus()
         }
         continue
       }
@@ -536,27 +615,41 @@ export class SyncClient {
   // snapshot too big for the server isn't sent, and the log stays: it's
   // tried again after another COMPACT_AT changes.)
   private async compact(): Promise<void> {
+    if (this.stopped) return
     const seq = this.cursor
-    const dropped = gcTombstones(this.records)
+    const skip = new Set<string>([...this.pending, ...[...this.inflight.values()].flat()])
+    const dropped = gcTombstones(this.records, Date.now(), skip)
     if (dropped) this.saveSoon()
     const blob = await seal(this.keys!, JSON.stringify({ r: serializeRecords(this.records) }))
+    if (this.stopped) return
     this.backlog = 0
     if (blob.length > MAX_BLOB) {
       this.log(`sync: a snapshot would be ${(blob.length / 1048576).toFixed(1)} MiB, over the server's limit; not compacting`)
-      if (this.full) this.fatal = 'this account is full on the server, and too big to compact'
+      if (this.full) {
+        this.fatal = 'this account is full on the server, and too big to compact'
+        this.setConnection('error')
+      }
       return
     }
-    if (seq > 0 && this.send({ t: 'compact', seq, blob })) this.full = false
+    if (seq > 0 && this.send({ t: 'compact', seq, blob })) {
+      this.lastCompactSeq = seq
+      this.full = false
+    } else if (this.full && seq <= 0) {
+      this.fatal = 'this account is full on the server, and has nothing to compact'
+      this.setConnection('error')
+    }
   }
 
   // ---- Saving ----
 
   private saveSoon(): void {
+    if (this.stopped) return
     clearTimeout(this.saveTimer)
     this.saveTimer = setTimeout(() => this.save(), SAVE_DELAY_MS)
   }
 
   private save(): void {
+    if (this.stopped) return
     const state: SavedSyncState = {
       version: 1,
       device: this.clock.device,

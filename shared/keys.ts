@@ -7,7 +7,7 @@
 // Chrome's own shortcut for the same key sees it, so they work whatever
 // has the keyboard (a page, Grove's UI, a chrome:// page, a PDF) and no
 // page can swallow them. The launcher writes each command's key into the
-// profile's prefs (launcher/grove.mjs), as Chrome won't take a manifest's
+// profile's prefs (launcher/grove.ts), as Chrome won't take a manifest's
 // suggestion for a key of its own; the user can change any of them at
 // chrome://extensions/shortcuts. A command's key must have Ctrl or Alt
 // (not both), and may add Shift, on A-Z, 0-9, Comma, Period, the arrows,
@@ -95,7 +95,7 @@ export const GROVE_KEYS: GroveKey[] = [
   { command: 'keys-help', description: 'Keyboard shortcuts (this list)', group: 'Grove', key: 'Alt+H' }
 ]
 
-// The ones bound before this table existed (launcher/grove.mjs keeps them).
+// The ones bound before this table existed (launcher/grove.ts keeps them).
 export const WINDOW_KEYS: GroveKey[] = [
   { command: 'new-blank-window', description: 'New blank window', group: 'Windows', key: 'Ctrl+Shift+N' },
   { command: 'new-private-window', description: 'New private window', group: 'Windows', key: 'Ctrl+Shift+P' }
@@ -123,17 +123,18 @@ export const CHROME_KEYS: { keys: string; mac?: string; description: string; gro
 
 // The prefs key Chrome keeps a command's binding under
 // (extensions.commands): "<platform>:<key>".
-export function prefsKey(k: GroveKey, platform: NodeJS.Platform | string): string {
+export function prefsKey(k: GroveKey, platform: string): string {
   if (platform === 'darwin') return `mac:${k.mac ?? k.key.replace(/\bCtrl\b/, 'Command')}`
   return `${platform === 'win32' ? 'windows' : 'linux'}:${k.key}`
 }
 
 // A key as the user reads it on this platform.
 export function keyLabel(key: string, mac: boolean): string {
+  if (!key) return ''
   const names: Record<string, string> = { PageDown: 'PgDn', PageUp: 'PgUp', 'Page Down': 'PgDn', 'Page Up': 'PgUp', Comma: ',', Period: '.', Plus: '+', Minus: '−' }
-  const parts = key.split('+')
-  // (A key that is itself "+".)
-  const last = parts.pop() || '+'
+  const trailingPlus = key.endsWith('++') || key === '+'
+  const parts = trailingPlus ? (key === '+' ? [] : key.slice(0, -2).split('+')) : key.split('+')
+  const last = trailingPlus ? '+' : parts.pop() || ''
   if (!mac) return [...parts, names[last] ?? last].join('+')
   // macOS's order: ⌃⌥⇧⌘.
   const order: [string, string[]][] = [
@@ -166,13 +167,23 @@ export function tabOrder<E extends { id: string; pinned: boolean; groupId?: stri
 // A section's entries as the sidebar draws them: a folder's tabs together,
 // where its first one is.
 function section<E extends { groupId?: string }>(entries: E[]): E[] {
+  const byGroup = new Map<string, E[]>()
+  for (const e of entries) {
+    if (!e.groupId) continue
+    let list = byGroup.get(e.groupId)
+    if (!list) {
+      list = []
+      byGroup.set(e.groupId, list)
+    }
+    list.push(e)
+  }
   const out: E[] = []
   const seen = new Set<string>()
   for (const e of entries) {
     if (!e.groupId) out.push(e)
     else if (!seen.has(e.groupId)) {
       seen.add(e.groupId)
-      out.push(...entries.filter((x) => x.groupId === e.groupId))
+      out.push(...byGroup.get(e.groupId)!)
     }
   }
   return out

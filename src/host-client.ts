@@ -50,28 +50,38 @@ export const latestState = (): WindowState | undefined => last
 
 let last: WindowState | undefined
 
+function emit<T extends unknown[]>(set: Set<(...args: T) => void>, ...args: T): void {
+  for (const fn of set) {
+    try {
+      fn(...args)
+    } catch (err) {
+      console.error('[grove] listener error', err)
+    }
+  }
+}
+
 ;(window as unknown as Record<string, unknown>)[UI_RECEIVER] = {
   update(state: WindowState) {
     last = state
-    listeners.forEach((l) => l(state))
+    emit(listeners, state)
   },
   focusUrlBar() {
-    urlBarListeners.forEach((l) => l())
+    emit(urlBarListeners)
   },
   openNewTabSearch() {
-    newTabSearchListeners.forEach((l) => l())
+    emit(newTabSearchListeners)
   },
   suggestions(input: string, list: HistorySuggestion[]) {
-    suggestionListeners.forEach((l) => l(input, list))
+    emit(suggestionListeners, input, list)
   },
   key(command: string) {
-    keyListeners.forEach((l) => l(command))
+    emit(keyListeners, command)
   },
   tabList(tabs: TabListItem[]) {
-    tabListListeners.forEach((l) => l(tabs))
+    emit(tabListListeners, tabs)
   },
   keyList(keys: { name: string; shortcut: string }[]) {
-    keyListListeners.forEach((l) => l(keys))
+    emit(keyListListeners, keys)
   }
 }
 

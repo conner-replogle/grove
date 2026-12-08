@@ -1,5 +1,6 @@
 // Grove's own settings, kept in <profile>/grove-settings.json.
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { DEFAULT_SETTINGS, UNLOAD_CHOICES, type GroveSettings } from '../shared/protocol.ts'
 
 export class Settings {
@@ -28,9 +29,10 @@ export class Settings {
       Object.entries(next).filter(([k, v]) => this.value[k as keyof GroveSettings] !== v)
     ) as Partial<GroveSettings>
     if (!Object.keys(changed).length) return changed
-    this.value = next
+    mkdirSync(dirname(this.path), { recursive: true })
     writeFileSync(`${this.path}.tmp`, JSON.stringify(next, null, 1) + '\n')
     renameSync(`${this.path}.tmp`, this.path)
+    this.value = next
     return changed
   }
 }

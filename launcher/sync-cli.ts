@@ -19,8 +19,21 @@ import { deriveKeys, newSecret } from '../host/sync/crypto.ts'
 import { checkServer, parseSyncCode, syncCode } from '../host/sync/manager.ts'
 import { DEFAULT_SYNC_SERVER } from '../shared/sync-protocol.ts'
 
-// Takes `--name value` out of args.
-function option(args, name) {
+interface InviteInfo {
+  code: string
+  account?: string
+  used?: number
+  note?: string
+}
+
+// Takes `--name value` or `--name=value` out of args.
+function option(args: string[], name: string): string | undefined {
+  const eq = args.findIndex((a) => a.startsWith(`${name}=`))
+  if (eq >= 0) {
+    const value = args.splice(eq, 1)[0].slice(name.length + 1)
+    if (!value) throw new Error(`${name} needs a value`)
+    return value
+  }
   const at = args.indexOf(name)
   if (at < 0) return undefined
   const [, value] = args.splice(at, 2)
@@ -28,23 +41,28 @@ function option(args, name) {
   return value
 }
 
-async function admin(server, method, path, body) {
+async function admin<T = unknown>(server: string, method: string, path: string, body?: unknown): Promise<T> {
   const token = process.env.GROVE_SYNC_ADMIN_TOKEN
   if (!token) throw new Error("set GROVE_SYNC_ADMIN_TOKEN to the server's ADMIN_TOKEN")
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
   const res = await fetch(`${server}/admin/invites${path}`, {
     method,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: body && JSON.stringify(body)
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(15_000)
   })
   if (!res.ok) throw new Error(`${server}: ${res.status} ${(await res.text()).trim()}`)
-  return res.status === 204 ? undefined : res.json()
+  return (res.status === 204 ? undefined : await res.json()) as T
 }
 
-export async function syncCli(profile, args, running) {
+export async function syncCli(profile: string, args: string[], running: boolean): Promise<void> {
   const [cmd, ...rest] = args
   // The server the admin commands go to.
-  const adminServer = () => checkServer(option(rest, '--server') ?? DEFAULT_SYNC_SERVER)
-  const restart = () => running && console.log('Restart Grove for this to take effect.')
+  const adminServer = (): string => checkServer(option(rest, '--server') ?? DEFAULT_SYNC_SERVER)
+  const restart = (): void => {
+    if (running) console.log('Restart Grove for this to take effect.')
+  }
   switch (cmd) {
     case 'setup': {
       const invite = option(rest, '--invite')
@@ -84,13 +102,13 @@ export async function syncCli(profile, args, running) {
       return restart()
     case 'invite': {
       const server = adminServer()
-      const invite = await admin(server, 'POST', '', { note: rest.join(' ') })
+      const invite = await admin<InviteInfo>(server, 'POST', '', { note: rest.join(' ') })
       return console.log(invite.code)
     }
     case 'invites': {
-      const list = await admin(adminServer(), 'GET', '')
+      const list = await admin<InviteInfo[]>(adminServer(), 'GET', '')
       for (const i of list) {
-        const state = i.account ? `used ${new Date(i.used).toLocaleDateString()} by ${i.account}` : 'unused'
+        const state = i.account ? `used ${new Date(i.used ?? 0).toLocaleDateString()} by ${i.account}` : 'unused'
         console.log(`${i.code}  ${state}${i.note ? `  (${i.note})` : ''}`)
       }
       return
@@ -114,5 +132,6 @@ for a sync server's admin (GROVE_SYNC_ADMIN_TOKEN; --server <url>):
   grove sync invite [note]               make an invite code
   grove sync invites                     list invites
   grove sync revoke <code>               take back an unused invite`)
+      if (cmd && cmd !== 'help' && cmd !== '--help' && cmd !== '-h') process.exitCode = 1
   }
 }

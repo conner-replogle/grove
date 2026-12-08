@@ -2,7 +2,7 @@
 // Signs a release's SHA256SUMS with Grove's release key, for the updater
 // (host/updates.ts) to check:
 //
-//   GROVE_RELEASE_KEY="$(cat release-key.pem)" node scripts/sign.mjs release/SHA256SUMS
+//   GROVE_RELEASE_KEY="$(cat release-key.pem)" node scripts/sign.ts release/SHA256SUMS
 //
 // Writes <file>.sig (the ed25519 signature, base64). The key is the private
 // half of host/updates.ts's RELEASE_KEY; a key that isn't is refused, so a
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 const file = process.argv[2]
 const pem = process.env.GROVE_RELEASE_KEY
 if (!file || !pem) {
-  console.error('usage: GROVE_RELEASE_KEY=<private key PEM> node scripts/sign.mjs <file>')
+  console.error('usage: GROVE_RELEASE_KEY=<private key PEM> node scripts/sign.ts <file>')
   process.exit(1)
 }
 const updates = readFileSync(fileURLToPath(new URL('../host/updates.ts', import.meta.url)), 'utf8')

@@ -72,7 +72,12 @@ export function insertPane(root: SplitNode, entryId: string, side: SplitSide, ta
     const old = { ...n, size: 100 - share }
     return { direction, size: n.size, children: first ? [fresh, old] : [old, fresh] }
   }
-  const without = tidy(root, (id) => id !== entryId) ?? { entryId: targetId ?? entryId, size: 100 }
+  const stripped = tidy(root, (id) => id !== entryId)
+  if (!stripped) {
+    if (!targetId || targetId === entryId) return root
+    return tidy(pair({ entryId: targetId, size: 100 }, 50))!
+  }
+  const without = stripped
   if (targetId && targetId !== entryId && leaves(without).includes(targetId)) {
     const visit = (n: SplitNode): SplitNode =>
       isLeaf(n) ? (n.entryId === targetId ? pair(n, 50) : n) : { ...n, children: n.children.map(visit) }

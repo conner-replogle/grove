@@ -22,7 +22,7 @@ import windowSvg from 'lucide-static/icons/app-window.svg'
 import privateSvg from 'lucide-static/icons/hat-glasses.svg'
 import wrenchSvg from 'lucide-static/icons/wrench.svg'
 import type { EntryView, HostCommand, WindowState } from '../shared/protocol.ts'
-import { anchorAt } from './extensions-anchor'
+import { anchorAt, CHROME_MENU_REACH } from './extensions-anchor'
 import { send, subscribe } from './host-client'
 import { openSettings } from './settings'
 import { svg } from './svg'
@@ -30,10 +30,6 @@ import { deepActiveElement, menuKeys, returnToPage, takeKeyboard } from './keybo
 import { showKeyHelp } from './key-help'
 import { keyLabel } from '../shared/keys.ts'
 import keyboardSvg from 'lucide-static/icons/keyboard.svg'
-
-// About the width of Chrome's own app menu, so it opens rightward from the
-// button instead of off the window's left edge.
-const CHROME_MENU_REACH = 340
 
 const mac = navigator.platform.startsWith('Mac')
 const keys = (k: string): string => keyLabel(k, mac)
@@ -49,11 +45,14 @@ export function showAppMenu(): HTMLElement {
   const root = (): ShadowRoot | null | undefined => document.querySelector('webui-browser-app')?.shadowRoot
   let state: WindowState | undefined
   let menu: HTMLElement | undefined
+  let lastRenderKey = ''
 
   const button = el('button')
+  button.type = 'button'
   button.id = 'groveAppMenu'
   button.title = 'Menu'
   button.setAttribute('aria-label', 'Menu')
+  button.setAttribute('aria-haspopup', 'menu')
   button.append(svg(menuSvg))
   button.addEventListener('pointerdown', (e) => e.stopPropagation())
   button.addEventListener('click', (e) => {
@@ -75,6 +74,7 @@ export function showAppMenu(): HTMLElement {
     if (!menu) return
     menu.remove()
     menu = undefined
+    lastRenderKey = ''
     button.classList.remove('open')
     if (byKeyboard && back) returnToPage()
     byKeyboard = false
@@ -82,21 +82,30 @@ export function showAppMenu(): HTMLElement {
 
   const open = (keyboard = false): void => {
     byKeyboard = keyboard
+    lastRenderKey = ''
     menu = el('div', 'grove-app-menu')
+    menu.setAttribute('role', 'menu')
     menu.addEventListener('pointerdown', (e) => e.stopPropagation())
     menu.addEventListener('keydown', (e) => {
-      if (menu && menuKeys(e, [...menu.querySelectorAll<HTMLElement>('button')])) e.stopPropagation()
+      if (menu && menuKeys(e, [...menu.querySelectorAll<HTMLElement>('button')])) return e.stopPropagation()
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        e.stopPropagation()
+        close()
+      }
     })
     button.classList.add('open')
     root()?.append(menu)
     // The page's zoom comes with its site info.
     if (active()) send({ type: 'siteInfo' })
-    render()
+    render(true)
   }
 
-  const item = (icon: string, label: string, run: () => void, shortcut = '', disabled = false): HTMLButtonElement => {
+  const item = (action: string, icon: string, label: string, run: () => void, shortcut = '', disabled = false): HTMLButtonElement => {
     const b = el('button', 'grove-app-menu-item')
     b.type = 'button'
+    b.setAttribute('role', 'menuitem')
+    b.dataset.action = action
     b.disabled = disabled
     b.append(svg(icon), el('span', 'grove-app-menu-label', label))
     if (shortcut) b.append(el('span', 'grove-app-menu-keys', keys(shortcut)))
@@ -114,20 +123,25 @@ export function showAppMenu(): HTMLElement {
   const command = (c: HostCommand) => () => send(c)
   const page = (url: string) => command({ type: 'open', url, newTab: true })
 
-  const render = (): void => {
+  const render = (force = false): void => {
     if (!menu) return
     const entry = active()
     const url = entry?.url ?? ''
     const site = state?.site?.url === url ? state.site : undefined
     const isPage = /^(https?|file):/.test(url)
+    const key = JSON.stringify([isPage, site?.zoom ?? 1, !!state?.debug, !!state?.debug?.saving])
+    if (!force && key === lastRenderKey) return
+    lastRenderKey = key
 
     // Zoom, as in Chrome's menu: −, the level (a click resets it), +.
     const zoom = el('div', 'grove-app-menu-zoom')
     zoom.append(el('span', 'grove-app-menu-label', 'Zoom'))
-    const step = (icon: string, title: string, s: -1 | 0 | 1, text?: string): HTMLButtonElement => {
+    const step = (action: string, icon: string, title: string, s: -1 | 0 | 1, text?: string): HTMLButtonElement => {
       const b = el('button', 'grove-app-menu-step')
       b.type = 'button'
+      b.dataset.action = action
       b.title = title
+      b.setAttribute('aria-label', title)
       // (Extensions can't zoom Chrome's own pages.)
       b.disabled = !isPage
       if (text) b.textContent = text
@@ -136,38 +150,48 @@ export function showAppMenu(): HTMLElement {
       return b
     }
     zoom.append(
-      step(minusSvg, 'Zoom out', -1),
-      step('', 'Reset to 100%', 0, `${Math.round((site?.zoom ?? 1) * 100)}%`),
-      step(plusSvg, 'Zoom in', 1)
+      step('zoom-out', minusSvg, 'Zoom out', -1),
+      step('zoom-reset', '', 'Reset zoom to 100%', 0, `${Math.round((site?.zoom ?? 1) * 100)}%`),
+      step('zoom-in', plusSvg, 'Zoom in', 1)
     )
 
     // (A rebuild keeps the keyboard's place.)
-    const focusedLabel = menu.contains(deepActiveElement()) ? deepActiveElement()?.textContent : undefined
+    const activeEl = deepActiveElement() as HTMLElement | null
+    const focusedAction = activeEl && menu.contains(activeEl) ? activeEl.dataset.action : undefined
     menu.replaceChildren(
-      item(squarePlusSvg, 'New tab', command({ type: 'newTab' }), 'Ctrl+T'),
-      item(windowSvg, 'New window', command({ type: 'newWindow' }), 'Ctrl+N'),
-      item(windowSvg, 'New blank window', command({ type: 'newBlankWindow' }), 'Ctrl+Shift+N'),
-      item(privateSvg, 'New private window', command({ type: 'newPrivateWindow' }), 'Ctrl+Shift+P'),
+      item('new-tab', squarePlusSvg, 'New tab', command({ type: 'newTab' }), 'Ctrl+T'),
+      item('new-window', windowSvg, 'New window', command({ type: 'newWindow' }), 'Ctrl+N'),
+      item('new-blank', windowSvg, 'New blank window', command({ type: 'newBlankWindow' }), 'Ctrl+Shift+N'),
+      item('new-private', privateSvg, 'New private window', command({ type: 'newPrivateWindow' }), 'Ctrl+Shift+P'),
       el('div', 'grove-app-menu-separator'),
-      item(historySvg, 'History', page('chrome://history'), 'Ctrl+H'),
-      item(downloadSvg, 'Downloads', page('chrome://downloads'), mac ? '⌥⌘L' : 'Ctrl+J'),
-      item(bookmarkSvg, 'Bookmarks', page('chrome://bookmarks'), 'Ctrl+Shift+O'),
-      item(keySvg, 'Passwords', page('chrome://password-manager')),
-      item(puzzleSvg, 'Extensions', page('chrome://extensions')),
-      item(trashSvg, 'Delete browsing data', page('chrome://settings/clearBrowserData'), mac ? '⇧⌘⌫' : 'Ctrl+Shift+Del'),
+      item('history', historySvg, 'History', page('chrome://history'), 'Ctrl+H'),
+      item('downloads', downloadSvg, 'Downloads', page('chrome://downloads'), mac ? '⌥⌘L' : 'Ctrl+J'),
+      item('bookmarks', bookmarkSvg, 'Bookmarks', page('chrome://bookmarks'), 'Ctrl+Shift+O'),
+      item('passwords', keySvg, 'Passwords', page('chrome://password-manager')),
+      item('extensions', puzzleSvg, 'Extensions', page('chrome://extensions')),
+      item('clear-data', trashSvg, 'Delete browsing data', page('chrome://settings/clearBrowserData'), mac ? '⇧⌘⌫' : 'Ctrl+Shift+Del'),
       el('div', 'grove-app-menu-separator'),
       zoom,
-      item(printerSvg, 'Print…', command({ type: 'print' }), 'Ctrl+P', !isPage),
+      item('print', printerSvg, 'Print…', command({ type: 'print' }), 'Ctrl+P', !isPage),
       el('div', 'grove-app-menu-separator'),
-      item(settingsSvg, 'Grove settings', openSettings, 'Ctrl+Comma'),
-      item(keyboardSvg, 'Keyboard shortcuts', showKeyHelp, 'Alt+H'),
-      item(wrenchSvg, 'Chrome settings', page('chrome://settings')),
+      item('settings', settingsSvg, 'Grove settings', openSettings, 'Ctrl+Comma'),
+      item('keys', keyboardSvg, 'Keyboard shortcuts', showKeyHelp, 'Alt+H'),
+      item('chrome-settings', wrenchSvg, 'Chrome settings', page('chrome://settings')),
       ...(state?.debug
-        ? [item(bugSvg, state.debug.saving ? 'Saving bug report…' : 'Save bug report', command({ type: 'debugSave' }), '', state.debug.saving)]
+        ? [
+            item(
+              'debug-save',
+              bugSvg,
+              state.debug.saving ? 'Saving bug report…' : 'Save bug report',
+              command({ type: 'debugSave' }),
+              '',
+              state.debug.saving
+            )
+          ]
         : []),
-      item(ellipsisSvg, 'More from Chrome…', chromeMenu)
+      item('chrome-menu', ellipsisSvg, 'More from Chrome…', chromeMenu)
     )
-    if (focusedLabel !== undefined) [...menu.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent === focusedLabel)?.focus()
+    if (focusedAction) menu.querySelector<HTMLElement>(`button[data-action="${CSS.escape(focusedAction)}"]`)?.focus()
     // Under the button, its left edge with the button's, kept in the window.
     const r = button.getBoundingClientRect()
     const width = menu.offsetWidth
@@ -199,9 +223,17 @@ export function showAppMenu(): HTMLElement {
     },
     true
   )
-  addEventListener('keydown', (e) => {
-    if (menu && e.key === 'Escape') close()
-  })
+  addEventListener(
+    'keydown',
+    (e) => {
+      if (menu && e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        close()
+      }
+    },
+    true
+  )
   addEventListener('blur', () => close())
   addEventListener('resize', () => close())
 

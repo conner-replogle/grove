@@ -57,8 +57,8 @@ if ! gh secret list -R "$repo" | grep -q '^GROVE_RELEASE_KEY\b'; then
   exit 1
 fi
 
-pnpm exec tsc --noEmit
-pnpm exec vitest run
+pnpm typecheck
+pnpm test
 
 node -e "
   const fs = require('fs')

@@ -3,7 +3,8 @@
 // in the profile and applies them as DevTools permission overrides, which
 // last as long as the launcher's DevTools connection, so every start
 // applies them again.
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { PERMISSION_KINDS, type PermissionKind } from '../shared/protocol.ts'
 
 // Chrome's own permission descriptors for each kind. Local network access
@@ -65,6 +66,11 @@ export class SitePermissions {
     await this.applyOne(entry)
   }
 
+  // What the site was given for one kind, if it was asked.
+  settingOf(origin: string, kind: PermissionKind): Setting | undefined {
+    return this.saved.find((s) => s.origin === origin && s.kind === kind)?.setting
+  }
+
   // What the site was given.
   forOrigin(origin: string): { kind: PermissionKind; setting: Setting }[] {
     return this.saved.filter((s) => s.origin === origin).map(({ kind, setting }) => ({ kind, setting }))
@@ -78,6 +84,7 @@ export class SitePermissions {
   }
 
   private save(): void {
+    mkdirSync(dirname(this.path), { recursive: true })
     const tmp = `${this.path}.tmp`
     writeFileSync(tmp, JSON.stringify(this.saved, null, 1))
     renameSync(tmp, this.path)

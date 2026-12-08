@@ -13,12 +13,13 @@
 // The timeline: the host's log, the UI's and the bridge's console and
 // errors, Chrome's own output, the UI's commands and the bridge's events,
 // the states pushed to the windows, and, in Debug mode, the clicks and
-// keys in the window's UI. The launcher feeds it (launcher/grove.mjs);
+// keys in the window's UI. The launcher feeds it (launcher/grove.ts);
 // frames are only kept in Debug mode.
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export const KEEP_MS = 30_000
 // The log lines kept from Grove's start, whatever their age.
@@ -44,6 +45,7 @@ export interface PacketFile {
 
 export class DebugRecorder {
   private events: DebugEvent[] = []
+  private readonly history: DebugEvent[] = []
   private readonly startup: DebugEvent[] = []
   private readonly frames = new Map<number, Frame[]>()
   readonly startedAt = Date.now()
@@ -51,6 +53,8 @@ export class DebugRecorder {
   record(source: string, text: string): void {
     const e = { t: Date.now(), source, text: text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}…` : text }
     if (this.startup.length < STARTUP_LINES) this.startup.push(e)
+    this.history.push(e)
+    if (this.history.length > 1000) this.history.shift()
     this.events.push(e)
     if (this.events.length > MAX_EVENTS || this.events[0].t < e.t - KEEP_MS * 2) this.prune()
   }
@@ -73,6 +77,16 @@ export class DebugRecorder {
     else this.frames.delete(windowId)
   }
 
+  recent(limit = 400, all = false): DebugEvent[] {
+    if (all) return this.history.slice(-limit)
+    this.prune()
+    return this.events.slice(-limit)
+  }
+
+  startupLines(): DebugEvent[] {
+    return this.startup.slice()
+  }
+
   private prune(): void {
     const cutoff = Date.now() - KEEP_MS
     this.events = this.events.filter((e) => e.t >= cutoff).slice(-MAX_EVENTS)
@@ -82,37 +96,47 @@ export class DebugRecorder {
   async save(report: Record<string, unknown>, files: PacketFile[]): Promise<string> {
     const now = Date.now()
     this.prune()
+    const cutoff = now - KEEP_MS
+    for (const [windowId, list] of this.frames) {
+      let drop = 0
+      while (drop + 1 < list.length && list[drop + 1].t <= cutoff) drop++
+      if (drop) list.splice(0, drop)
+      if (!list.length || list[list.length - 1].t < cutoff - KEEP_MS) this.frames.delete(windowId)
+    }
     const stamp = new Date(now).toISOString().replace(/\..*/, '').replace(/[-:]/g, '').replace('T', '-')
     const name = `grove-debug-${stamp}`
-    const work = join(tmpdir(), `${name}-${process.pid}`)
+    const work = await mkdtemp(join(tmpdir(), 'grove-debug-'))
+    await chmod(work, 0o700).catch(() => {})
     const dir = join(work, name)
-    mkdirSync(dir, { recursive: true })
+    await mkdir(dir, { recursive: true })
     const at = (t: number): string => ((t - now) / 1000).toFixed(2)
     try {
-      const events = this.events.filter((e) => e.t >= now - KEEP_MS)
-      writeFileSync(join(dir, 'timeline.log'), events.map((e) => line(e, at)).join('\n') + '\n')
+      const events = this.events.filter((e) => e.t >= cutoff)
+      await writeFile(join(dir, 'timeline.log'), events.map((e) => line(e, at)).join('\n') + '\n')
 
       const shown: Record<string, { t: number; file: string }[]> = {}
       for (const [windowId, list] of this.frames) {
         const sub = `frames/w${windowId}`
-        mkdirSync(join(dir, sub), { recursive: true })
-        shown[windowId] = list.map((f) => {
-          const file = `${sub}/T${at(f.t)}.jpg`
-          writeFileSync(join(dir, file), Buffer.from(f.data, 'base64'))
-          return { t: Number(at(f.t)), file }
-        })
+        await mkdir(join(dir, sub), { recursive: true })
+        shown[windowId] = await Promise.all(
+          list.map(async (f, i) => {
+            const file = `${sub}/f${i}_T${at(f.t)}.jpg`
+            await writeFile(join(dir, file), Buffer.from(f.data, 'base64'))
+            return { t: Number(at(f.t)), file }
+          })
+        )
       }
-      writeFileSync(
+      await writeFile(
         join(dir, 'replay.html'),
         replayPage({ frames: shown, events: events.map((e) => ({ ...e, t: Number(at(e.t)) })) })
       )
 
       for (const f of files) {
-        mkdirSync(join(dir, f.name, '..'), { recursive: true })
-        writeFileSync(join(dir, f.name), f.data)
+        await mkdir(dirname(join(dir, f.name)), { recursive: true })
+        await writeFile(join(dir, f.name), f.data)
       }
       const startup = this.startup.map((e) => line(e, (t) => `+${((t - this.startedAt) / 1000).toFixed(2)}`))
-      writeFileSync(
+      await writeFile(
         join(dir, 'report.json'),
         JSON.stringify({ savedAt: new Date(now).toISOString(), keptSeconds: KEEP_MS / 1000, ...report, startup }, null, 1)
       )
@@ -122,7 +146,7 @@ export class DebugRecorder {
       await run('tar', ['-czf', out, '-C', work, name])
       return out
     } finally {
-      rmSync(work, { recursive: true, force: true })
+      await rm(work, { recursive: true, force: true }).catch(() => {})
     }
   }
 }
@@ -156,18 +180,41 @@ export function reveal(path: string): void {
 // Keeps a value's shape for the report, without secrets: sync codes,
 // tokens, keys and passwords, and the data: URLs of icons and snapshots.
 export function redact(value: unknown): unknown {
-  return JSON.parse(
-    JSON.stringify(value ?? null, (k, v) => {
+  try {
+    const json = JSON.stringify(value ?? null, (k, v) => {
       if (typeof v !== 'string') return v
-      if (/^(code|token|secret|password|invite|key|apiKey)$/i.test(k) && v) return '[redacted]'
+      if (/^(code|token|secret|password|invite|key|apiKey|accountId|authorization|cookie|set-cookie)$/i.test(k) && v) {
+        return '[redacted]'
+      }
       if (v.startsWith('data:') && v.length > 120) return `${v.slice(0, 40)}…[${v.length} chars]`
+      if (/^https?:\/\//i.test(v)) return scrubUrl(v)
       return v
     })
-  )
+    return json === undefined ? null : JSON.parse(json)
+  } catch {
+    return null
+  }
+}
+
+function scrubUrl(raw: string): string {
+  try {
+    const u = new URL(raw)
+    if (u.username || u.password) {
+      u.username = ''
+      u.password = ''
+    }
+    for (const key of [...u.searchParams.keys()]) {
+      if (/(token|secret|code|key|auth|pass|sig|session|jwt)/i.test(key)) u.searchParams.set(key, '[redacted]')
+    }
+    return u.href
+  } catch {
+    return raw
+  }
 }
 
 function replayPage(data: { frames: Record<string, { t: number; file: string }[]>; events: DebugEvent[] }): string {
   const json = JSON.stringify(data).replace(/</g, '\\u003c')
+const keepSec = KEEP_MS / 1000
   return `<!doctype html>
 <meta charset="utf-8">
 <title>Grove debug replay</title>
@@ -185,7 +232,7 @@ function replayPage(data: { frames: Record<string, { t: number; file: string }[]
   #log div.past { opacity: 1; }
   #log div.now { background: #fc04; }
 </style>
-<header><button id="play">Play</button><input id="slider" type="range" min="-30" max="0" step="0.05" value="0"><span id="t"></span></header>
+<header><button id="play">Play</button><input id="slider" type="range" min="-${keepSec}" max="0" step="0.05" value="0"><span id="t"></span></header>
 <main><div id="windows"></div><pre id="log"></pre></main>
 <script>
 const data = ${json}
@@ -219,7 +266,7 @@ slider.oninput = () => show(Number(slider.value))
 let timer
 document.getElementById('play').onclick = (e) => {
   if (timer) { clearInterval(timer); timer = undefined; e.target.textContent = 'Play'; return }
-  if (Number(slider.value) >= 0) slider.value = -30
+  if (Number(slider.value) >= 0) slider.value = -${keepSec}
   e.target.textContent = 'Pause'
   timer = setInterval(() => {
     const t = Math.min(0, Number(slider.value) + 0.05)

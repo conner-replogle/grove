@@ -4,11 +4,15 @@
   "version": "0.8.1",
   "type": "module",
   "description": "Grove's browser UI: injected into Chromium's WebUI browser (Webium)",
+  "engines": {
+    "node": ">=23.6.0"
+  },
   "scripts": {
-    "build": "node build.mjs",
-    "dev": "node launcher/grove.mjs --dev",
-    "start": "node build.mjs && node launcher/grove.mjs",
-    "typecheck": "tsc --noEmit",
+    "build": "node build.ts",
+    "build:dev": "node build.ts --dev",
+    "dev": "node build.ts --dev && node launcher/grove.ts --dev",
+    "start": "node build.ts && node launcher/grove.ts",
+    "typecheck": "tsc -p tsconfig.ui.json && tsc -p tsconfig.extension.json && tsc -p tsconfig.node.json && tsc -p tsconfig.test.json && tsc -p sync-worker/tsconfig.json",
     "test": "vitest run",
     "release": "scripts/release.sh"
   },

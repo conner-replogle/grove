@@ -16,6 +16,7 @@
 // outside the window, it goes to a blank window of its own, as in Zen (or,
 // over another of Grove's windows, joins that one).
 import type { EntryView, HostCommand, WindowState } from '../shared/protocol.ts'
+import { holdSidebarOut } from './compact'
 import { send } from './host-client'
 import { sidebarDrop } from './split'
 
@@ -49,23 +50,31 @@ export class Dragger {
   private pageDrop?: HostCommand
   private dragged?: HTMLElement
   private scrollSpeed = 0
+  private lastX = 0
+  private lastY = 0
   private zone?: HTMLElement
+  private readonly ac = new AbortController()
   active = false
 
   constructor(host: DragHost, root: ShadowRoot, state: () => WindowState | undefined) {
     this.host = host
     this.root = root
     this.state = state
-    host.addEventListener('pointermove', (e) => this.move(e))
-    host.addEventListener('pointerup', (e) => this.end(e, true))
-    host.addEventListener('pointercancel', (e) => this.end(e, false))
-    host.addEventListener('lostpointercapture', (e) => this.end(e, false))
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.active) this.finish(false)
-    })
+    const { signal } = this.ac
+    host.addEventListener('pointermove', (e) => this.move(e), { signal })
+    host.addEventListener('pointerup', (e) => this.end(e, true), { signal })
+    host.addEventListener('pointercancel', (e) => this.end(e, false), { signal })
+    host.addEventListener('lostpointercapture', (e) => this.end(e, false), { signal })
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Escape' && this.active) this.finish(false)
+      },
+      { signal }
+    )
     // Favicons are <img>s, which the browser would drag natively (and
     // cancel this drag).
-    root.addEventListener('dragstart', (e) => e.preventDefault())
+    root.addEventListener('dragstart', (e) => e.preventDefault(), { signal })
     // The click that ends a drag isn't a click on the folder under it.
     root.addEventListener(
       'click',
@@ -76,8 +85,13 @@ export class Dragger {
           e.preventDefault()
         }
       },
-      true
+      { capture: true, signal }
     )
+  }
+
+  destroy(): void {
+    if (this.active) this.finish(false)
+    this.ac.abort()
   }
 
   private swallowClick = false
@@ -108,6 +122,8 @@ export class Dragger {
         // A pointer the browser doesn't track (synthetic events): no capture.
       }
     }
+    this.lastX = e.clientX
+    this.lastY = e.clientY
     this.ghost!.style.translate = `${e.clientX - this.grab.x}px ${e.clientY - this.grab.y}px`
     this.toggleZone(e.clientY)
     this.target = this.targetAt(e.clientX, e.clientY)
@@ -122,6 +138,7 @@ export class Dragger {
     if (!node) return false
     this.active = true
     this.dragged = node
+    holdSidebarOut(true, 'drag')
     const box = node.getBoundingClientRect()
     this.grab = { x: x - box.left, y: y - box.top }
     const ghost = node.cloneNode(true) as HTMLElement
@@ -189,6 +206,7 @@ export class Dragger {
     this.active = false
     this.target = undefined
     this.pageDrop = undefined
+    holdSidebarOut(false, 'drag')
     sidebarDrop.end()
     this.scrollSpeed = 0
     this.ghost?.remove()
@@ -271,6 +289,22 @@ export class Dragger {
         const section = node.dataset.section === 'pinned' ? 'pinned' : 'tabs'
         const list = section === 'pinned' ? pinned : tabs
         const groupId = node.dataset.group
+        const splitBox = node.closest<HTMLElement>('.split-group')
+        const splitId = splitBox?.dataset.split
+        if (splitBox && splitId) {
+          const members = list.filter((e) => e.splitId === splitId)
+          if (members.some((e) => e.id === entryId)) return undefined
+          const sr = splitBox.getBoundingClientRect()
+          const before = y < sr.top + sr.height / 2
+          const firstId = members[0]?.id ?? id
+          const lastId = members.at(-1)?.id ?? id
+          const beforeId = before
+            ? firstId
+            : groupId
+              ? next(list.filter((e) => e.groupId === groupId), lastId, entryId)
+              : nextTopLevel(list, lastId, entryId)
+          return move(before ? 'before' : 'after', splitBox, { section, groupId, beforeId })
+        }
         const before = y < r.top + r.height / 2
         let beforeId: string | undefined = id
         if (!before) {
@@ -338,15 +372,25 @@ export class Dragger {
     if (node.dataset.kind !== 'tab' && node.dataset.kind !== 'folder') return undefined
     const pinned = node.dataset.section === 'pinned'
     const list = section(pinned)
-    // Inside a folder, the anchor is the folder as a whole.
+    // Inside a folder or split capsule, the anchor is the container as a whole.
     const anchorGroup = node.dataset.group
-    const anchor = anchorGroup ? (node.closest<HTMLElement>('.folder') ?? node) : node
+    const splitBox = !anchorGroup ? node.closest<HTMLElement>('.split-group') : null
+    const splitId = splitBox?.dataset.split
+    const anchor = anchorGroup ? (node.closest<HTMLElement>('.folder') ?? node) : (splitBox ?? node)
     if (anchorGroup === groupId) return undefined
     const r = anchor.getBoundingClientRect()
     const before = y < r.top + r.height / 2
-    const firstId = anchorGroup ? list.find((e) => e.groupId === anchorGroup)?.id : node.dataset.entry
+    const firstId = anchorGroup
+      ? list.find((e) => e.groupId === anchorGroup)?.id
+      : splitId
+        ? list.find((e) => e.splitId === splitId)?.id
+        : node.dataset.entry
     if (before) return move('before', anchor, pinned, firstId)
-    const lastId = anchorGroup ? list.findLast((e) => e.groupId === anchorGroup)?.id : node.dataset.entry
+    const lastId = anchorGroup
+      ? list.findLast((e) => e.groupId === anchorGroup)?.id
+      : splitId
+        ? list.findLast((e) => e.splitId === splitId)?.id
+        : node.dataset.entry
     return move('after', anchor, pinned, lastId && nextTopLevel(list, lastId, undefined, groupId))
   }
 
@@ -369,8 +413,11 @@ export class Dragger {
 
   private showIndicator(): void {
     const ind = this.indicator!
-    this.root.querySelectorAll('.drop-into').forEach((n) => n.classList.remove('drop-into'))
     const t = this.target
+    // Read geometry before mutating the DOM to avoid layout thrashing.
+    const host = t && t.where !== 'into' ? this.host.getBoundingClientRect() : undefined
+    const r = t && t.where !== 'into' ? t.node.getBoundingClientRect() : undefined
+    this.root.querySelectorAll('.drop-into').forEach((n) => n.classList.remove('drop-into'))
     if (!t) {
       ind.hidden = true
       return
@@ -381,16 +428,14 @@ export class Dragger {
       return
     }
     ind.hidden = false
-    const host = this.host.getBoundingClientRect()
-    const r = t.node.getBoundingClientRect()
     const vertical = t.node.dataset.kind === 'essential' || t.node.dataset.kind === 'workspace'
     ind.classList.toggle('vertical', vertical)
     if (vertical) {
-      const x = t.where === 'before' ? r.left - 2 : r.right + 2
-      ind.style.cssText = `left:${x - host.left - 1}px;top:${r.top - host.top}px;height:${r.height}px;width:2px`
+      const x = t.where === 'before' ? r!.left - 2 : r!.right + 2
+      ind.style.cssText = `left:${x - host!.left - 1}px;top:${r!.top - host!.top}px;height:${r!.height}px;width:2px`
     } else {
-      const y = t.where === 'before' ? r.top - 1 : r.bottom + 1
-      ind.style.cssText = `left:${r.left - host.left + 4}px;top:${y - host.top - 1}px;width:${r.width - 8}px;height:2px`
+      const y = t.where === 'before' ? r!.top - 1 : r!.bottom + 1
+      ind.style.cssText = `left:${r!.left - host!.left + 4}px;top:${y - host!.top - 1}px;width:${r!.width - 8}px;height:2px`
     }
   }
 
@@ -404,7 +449,12 @@ export class Dragger {
     if (speed && !was) {
       const step = (): void => {
         if (!this.active || !this.scrollSpeed) return
+        const prev = scroll.scrollTop
         scroll.scrollTop += this.scrollSpeed * 6
+        if (scroll.scrollTop !== prev) {
+          this.target = this.targetAt(this.lastX, this.lastY)
+          this.showIndicator()
+        }
         requestAnimationFrame(step)
       }
       requestAnimationFrame(step)
@@ -415,6 +465,7 @@ export class Dragger {
 // The entry after `id` in `list`, skipping the dragged one.
 function next(list: EntryView[], id: string, skip: string | undefined): string | undefined {
   const i = list.findIndex((e) => e.id === id)
+  if (i < 0) return undefined
   return list.slice(i + 1).find((e) => e.id !== skip)?.id
 }
 
@@ -427,6 +478,7 @@ function nextTopLevel(
   skipGroup?: string
 ): string | undefined {
   const i = list.findIndex((e) => e.id === id)
+  if (i < 0) return undefined
   const own = list[i]?.groupId
   return list
     .slice(i + 1)
